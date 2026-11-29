@@ -32,6 +32,67 @@ _PER_EPISODE_FIELDS = (
     "termination_reason", "forced_stop",
 )
 
+#: OVF fields shared by memory_diagnostics.jsonl, prompt_diagnostics.jsonl and
+#: the single-Episode step trace.  The two candidate/injection states are kept
+#: separate: a detection is never reported as an injected memory.
+_OVF_DEFAULTS: dict[str, Any] = {
+    "ovf_enabled": False,
+    "ovf_triggered": False,
+    "ovf_skip_reason": None,
+    "ovf_queries": [],
+    "ovf_rejected_queries": [],
+    "ovf_query_source": None,
+    "ovf_detection_count": 0,
+    "ovf_valid_detection_count": 0,
+    "ovf_candidate_formed": False,
+    "ovf_selected_query": None,
+    "ovf_selected_confidence": None,
+    "ovf_selected_bbox": None,
+    "ovf_evidence_id": None,
+    "ovf_candidate_text": None,
+    "ovf_actual_injection": False,
+    "ovf_inference_latency_ms": None,
+    "ovf_error": None,
+    "ovf_step": None,
+    "ovf_episode_id": None,
+    "ovf_scene_id": None,
+    "ovf_rollout_idx": None,
+    "ovf_model_path": None,
+    "ovf_device": None,
+    "ovf_confidence_threshold": None,
+    "ovf_every_n_steps": None,
+    "ovf_max_queries": None,
+    "ovf_c_group_context_present": False,
+    "ovf_c_group_has_candidate": False,
+    "ovf_l1_status": None,
+    "ovf_l3_candidate_count": 0,
+    "ovf_l3_prompt_budget_excluded": False,
+    "ovf_l3_skipped_reason": None,
+}
+OVF_FIELDS = tuple(_OVF_DEFAULTS)
+
+
+def ovf_diagnostic_fields(diagnostic: Any) -> dict[str, Any]:
+    """Return the stable OVF fields, defaulting when the arm is disabled."""
+    source = diagnostic.get("ovf") if isinstance(diagnostic, dict) else None
+    if not isinstance(source, dict):
+        source = {}
+    fields: dict[str, Any] = {}
+    for name, default in _OVF_DEFAULTS.items():
+        value = source.get(name, default)
+        if isinstance(default, bool):
+            value = bool(value)
+        elif isinstance(value, list):
+            value = list(value)
+        elif isinstance(value, dict):
+            value = dict(value)
+        fields[name] = value
+    fields["ovf_enabled"] = bool(source.get("ovf_enabled", False))
+    fields["ovf_triggered"] = bool(source.get("ovf_triggered", False))
+    fields["ovf_actual_injection"] = bool(source.get("ovf_actual_injection", False))
+    return fields
+
+
 #: C-arm object-level admission fields shared with memory_diagnostics.jsonl.
 HISTORY_ADMISSION_FIELDS = (
     "history_admission_mode",
@@ -161,6 +222,30 @@ def build_prompt_protocol(memory: Any) -> dict[str, Any]:
                             grounder_config, "history_admission_mode", "off",
                         ),
                     })
+    if getattr(memory, "ovf_enabled", False):
+        layer_activation["open_vocab_fallback"] = (
+            "current_rgb_only_after_c_group_empty"
+        )
+        budget["open_vocab_fallback"] = {
+            "trigger": (
+                "original C L1 and on-demand L3 both have zero candidates; "
+                "a C-group candidate rejected by the budget suppresses OVF"
+            ),
+            "schedule": "memory.extract_every_n_steps",
+            "model_path": memory.ovf_model_path,
+            "device": memory.ovf_device,
+            "confidence": memory.extractor_confidence,
+            "confidence_note": (
+                "initial YOLO11 threshold reused; YOLO-World scores are not "
+                "calibrated against YOLO11"
+            ),
+            "max_queries": 8,
+            "evidence": (
+                "one real current-RGB detection; no OCR, world coordinate, "
+                "distance, historical object or ObjectNode"
+            ),
+            "injection": "same Navigation Memory formatter, position and budget",
+        }
     adaptive = getattr(memory, "adaptive_l3_query", None)
     if getattr(adaptive, "enabled", False):
         # Separate, opt-in arm: the original L1 layer is unchanged and L3 facts
@@ -251,6 +336,7 @@ def prompt_diagnostic_row(
     }
     for field in HISTORY_ADMISSION_FIELDS:
         row[field] = diagnostic.get(field)
+    row.update(ovf_diagnostic_fields(diagnostic))
     if not isinstance(context, dict):
         row["prompt_diagnostic_missing"] = True
         return row

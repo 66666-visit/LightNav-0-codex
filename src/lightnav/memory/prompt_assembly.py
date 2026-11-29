@@ -83,6 +83,9 @@ def build_prompt_context(
     on_demand_source: str = "l3_clip_query",
     on_demand_empty_reason: str = "no_valid_on_demand_match",
     on_demand_context_source: str = "l3_on_demand",
+    on_open_vocab_fallback: (
+        Callable[[dict[str, Any]], tuple[MemoryContext | None, dict[str, Any]]] | None
+    ) = None,
 ) -> PromptContextResult:
     """Build the mode's context without changing any underlying memory record."""
     if plan.require_legacy():
@@ -97,6 +100,7 @@ def build_prompt_context(
     l3_org: L3Organization | None = None
     l1_context: MemoryContext | None = None
     l3_context: MemoryContext | None = None
+    l1_status: str | None = None
     local_graph_pending = False
     diagnostics: dict[str, Any] = {
         "mode": plan.mode,
@@ -110,6 +114,7 @@ def build_prompt_context(
             step=step, instruction=instruction, current_place_id=current_place_id,
             rgb_width=rgb_width, events=events,
         )
+        l1_status = getattr(local_graph_fusion, "last_build_status", "not_attempted")
         local_graph_pending = l1_context is not None
         diagnostics["layers"]["l1"] = {
             "layer": "l1", "source": "local_graph_fusion",
@@ -127,6 +132,7 @@ def build_prompt_context(
             max_chars=builder_chars,
         )
         l1_context = l1_org.context
+        l1_status = "built" if l1_context is not None else "no_candidates"
         diagnostics["layers"]["l1"] = l1_org.diagnostics()
 
     if plan.uses_l3:
@@ -258,6 +264,49 @@ def build_prompt_context(
     else:
         context = l3_context
         source = "l3_original" if plan.l3_source == "original" else "l3_organized"
+    if on_open_vocab_fallback is not None:
+        l3_layer = (
+            diagnostics["layers"].get("l3_on_demand")
+            or diagnostics["layers"].get("l3")
+            or {}
+        )
+        l3_item_count = int(l3_layer.get("item_count", 0) or 0)
+        l3_candidate_count = int(
+            l3_layer.get("candidate_count", l3_item_count) or 0
+        )
+        c_group_has_candidate = bool(
+            l1_context is not None
+            or l1_status in {"built", "budget_excluded", "reactivation_suppressed"}
+            or l3_item_count > 0
+            or l3_candidate_count > 0
+        )
+        ovf_context, ovf_diagnostic = on_open_vocab_fallback({
+            "step": step,
+            "instruction": instruction,
+            "c_group_context_present": context is not None,
+            "c_group_has_candidate": c_group_has_candidate,
+            "l1_status": l1_status,
+            "l3_candidate_count": l3_candidate_count,
+            "l3_prompt_budget_excluded": bool(
+                l3_layer.get("prompt_budget_excluded", False)
+            ),
+        })
+        diagnostics["ovf"] = dict(ovf_diagnostic)
+        diagnostics["layers"]["ovf"] = {
+            "layer": "ovf",
+            "source": "yolo_world_open_vocab",
+            "item_count": len(ovf_context.layer_items) if ovf_context is not None else 0,
+            "prompt_chars": len(ovf_context.text) if ovf_context is not None else 0,
+            "trigger": l1_status,
+            "empty_reason": (
+                None if ovf_context is not None
+                else ovf_diagnostic.get("ovf_skip_reason")
+            ),
+        }
+        if context is None and ovf_context is not None:
+            context = ovf_context
+            source = "ovf_current_rgb"
+            local_graph_pending = False
     diagnostics["omitted_items"] = (
         (l1_org.omitted_items if l1_org is not None else 0)
         + (l3_org.omitted_items if l3_org is not None else 0)
@@ -270,7 +319,7 @@ def build_prompt_context(
             ref.event_id for item in (context.layer_items if context is not None else [])
             for ref in item.evidence_refs
         ))
-        if plan.uses_l1 and source != "l3_on_demand" else ()
+        if plan.uses_l1 and source not in {"l3_on_demand", "ovf_current_rgb"} else ()
     )
     return _result(
         plan, context, source, budget_chars, diagnostics,

@@ -46,6 +46,7 @@ from lightnav.habitat.prompt_artifacts import (
     append_prompt_diagnostics,
     build_prompt_protocol,
     legacy_prompt_diagnostic_row,
+    ovf_diagnostic_fields,
     prompt_diagnostic_row,
     write_or_match_prompt_protocol,
     write_per_episode_csv,
@@ -104,6 +105,9 @@ class MemoryConfig:
     adaptive_l3_query: AdaptiveL3QueryConfig = field(default_factory=AdaptiveL3QueryConfig)
     prompt_mode: str = "legacy"
     prompt_measurement: bool = False
+    ovf_enabled: bool = False
+    ovf_model_path: str = ""
+    ovf_device: str = "cpu"
 
     def __post_init__(self) -> None:
         if self.top_k < 1 or self.max_context_chars < 1:
@@ -218,6 +222,36 @@ class MemoryConfig:
                 local_graph_enabled=self.local_graph.enabled,
                 spatial_l3_mode=self.spatial_l3.mode,
             )
+        if self.ovf_enabled:
+            if not self.enabled:
+                raise ValueError("OVF requires memory_enabled")
+            if not self.local_graph.enabled:
+                raise ValueError("OVF requires local_graph_enabled (the C arm)")
+            if self.prompt_mode != "l1_original_only":
+                raise ValueError(
+                    "OVF is defined only for the l1_original_only C arm"
+                )
+            if self.adaptive_l3_query.enabled:
+                raise ValueError(
+                    "OVF C+OVF must not also enable the adaptive L3 query arm"
+                )
+            if not self.ovf_model_path:
+                raise ValueError("memory.ovf_model_path is required when OVF is enabled")
+            if not isinstance(self.ovf_device, str) or not self.ovf_device.strip():
+                raise ValueError("memory.ovf_device must be a nonempty string")
+            if self.extractor != "yolo11":
+                raise ValueError(
+                    "OVF is a fallback for the C arm and requires the L1 yolo11 extractor"
+                )
+            if self.spatial_l3.mode != "geometry_on_demand":
+                raise ValueError(
+                    "OVF requires the C arm's on-demand geometry L3 "
+                    "(spatial_l3_mode=geometry_on_demand)"
+                )
+            if self.spatial_l3.history_admission_mode != "once_per_object":
+                raise ValueError(
+                    "OVF requires the C arm's once_per_object history admission"
+                )
 
 
 @dataclass
@@ -508,6 +542,24 @@ def build_velocity_policy(
         place_extractor = None
         spatial_extractor = None
         clip_encoder = None
+        open_vocab_fallback = None
+        if cfg.memory.ovf_enabled:
+            # Import only the OVF adapter when the arm is enabled.  Its module
+            # has no top-level ultralytics/CLIP import.  run_habitat_eval
+            # preflights the assets before the navigation engine; this
+            # constructor also validates direct policy construction.
+            from lightnav.memory.open_vocab_fallback import (
+                OpenVocabFallback,
+                OpenVocabFallbackConfig,
+            )
+
+            open_vocab_fallback = OpenVocabFallback(OpenVocabFallbackConfig(
+                enabled=True,
+                model_path=cfg.memory.ovf_model_path,
+                device=cfg.memory.ovf_device,
+                every_n_steps=cfg.memory.extract_every_n_steps,
+                confidence=cfg.memory.extractor_confidence,
+            ))
         if cfg.memory.extractor == "yolo11":
             from lightnav.memory.yolo_scene_extractor import YOLOSceneExtractor
 
@@ -568,6 +620,7 @@ def build_velocity_policy(
             clip_encoder=clip_encoder,
             prompt_mode=cfg.memory.prompt_mode,
             adaptive_l3_query_config=cfg.memory.adaptive_l3_query,
+            open_vocab_fallback=open_vocab_fallback,
         )
     return TrajVocabVLNCEPolicy(
         engine,
@@ -1221,8 +1274,21 @@ def run_habitat_eval(
             f"formal output already contains results: {results_jsonl}; use --resume"
         )
 
-    # Before the engine: a missing video dependency should fail in seconds, not after
-    # the weights are loaded.
+    # Before the engine: a missing video dependency or OVF asset should fail in
+    # seconds, not after the navigation weights and Habitat env are loaded.
+    if cfg.memory.ovf_enabled:
+        from lightnav.memory.open_vocab_fallback import (
+            OpenVocabFallbackConfig,
+            preflight_open_vocab_assets,
+        )
+
+        preflight_open_vocab_assets(OpenVocabFallbackConfig(
+            enabled=True,
+            model_path=cfg.memory.ovf_model_path,
+            device=cfg.memory.ovf_device,
+            every_n_steps=cfg.memory.extract_every_n_steps,
+            confidence=cfg.memory.extractor_confidence,
+        ))
     viz = _EvalVisualizer(cfg, output_dir) if (cfg.save_video or cfg.record_dir) else None
 
     engine, bundle = engine_factory(cfg)
@@ -1455,6 +1521,8 @@ def run_habitat_eval(
                             memory_diagnostic, memory_text=memory_text,
                             actual_injection=actual_injection,
                         )
+                        ovf_fields = ovf_diagnostic_fields(memory_diagnostic)
+                        ovf_fields["ovf_enabled"] = bool(cfg.memory.ovf_enabled)
                         memory_manager = getattr(policy, "memory_manager", None)
                         trace_row = {
                             "episode_id": episode_id,
@@ -1474,6 +1542,7 @@ def run_habitat_eval(
                             "max_steps": cfg.max_steps,
                             "seed": cfg.seed,
                             "step": step,
+                            **ovf_fields,
                             "instruction": instruction,
                             "position": position,
                             "rotation": rotation,
@@ -1611,6 +1680,8 @@ def run_habitat_eval(
                         inference_latencies.append(float(model_ms))
                     diagnostic = getattr(policy, "last_memory_diagnostic", None)
                     row = dict(diagnostic) if isinstance(diagnostic, dict) else {}
+                    row.update(ovf_diagnostic_fields(diagnostic))
+                    row["ovf_enabled"] = bool(cfg.memory.ovf_enabled)
                     row.update({
                         "episode_key": {
                             "scene_id": habitat_scene_id,

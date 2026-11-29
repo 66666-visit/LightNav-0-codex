@@ -269,6 +269,7 @@ class MemoryManager:
         adaptive_l3_query_config: AdaptiveL3QueryConfig | None = None,
         instance_grounder: object | None = None,
         instruction_landmark_provider: object | None = None,
+        open_vocab_fallback: object | None = None,
     ) -> None:
         if top_k < 0:
             raise ValueError("top_k must be nonnegative")
@@ -366,6 +367,16 @@ class MemoryManager:
             raise TypeError("instruction_landmark_provider must provide extract()")
         self.instruction_landmark_provider = instruction_landmark_provider
         self.instruction_landmarks: InstructionLandmarks | None = None
+        if open_vocab_fallback is not None:
+            for method in (
+                "reset_episode", "close_episode", "begin_step", "evaluate",
+                "finalize_injection", "diagnostics",
+            ):
+                if not callable(getattr(open_vocab_fallback, method, None)):
+                    raise TypeError(
+                        f"open_vocab_fallback must provide {method}()"
+                    )
+        self.open_vocab_fallback = open_vocab_fallback
         if self.instance_grounder is not None and not callable(
             getattr(self.instance_grounder, "select", None)
         ):
@@ -626,6 +637,13 @@ class MemoryManager:
         self.history_admission_gate.reset_episode(
             self.v3_scene_id, episode_id, rollout_idx,
         )
+        if self.open_vocab_fallback is not None:
+            self.open_vocab_fallback.reset_episode(
+                episode_id=episode_id,
+                instruction=instruction,
+                scene_id=self.v3_scene_id,
+                rollout_idx=rollout_idx,
+            )
         self.l3_query_stats = _empty_l3_query_stats()
         self.last_episode_l3_query_stats = {}
         self._l3_stats_step = None
@@ -891,6 +909,7 @@ class MemoryManager:
     def build_prompt_context(
         self, *, step: int, instruction: str, events: list[MemoryEvent],
         rgb_width: int, frame: object | None,
+        rgb: object | None = None,
         token_budget: MemoryTokenBudget | None = None,
         budget_failure: TokenBudgetFailure | None = None,
     ) -> PromptContextResult:
@@ -904,6 +923,70 @@ class MemoryManager:
         # this first call also covers Steps where L1 satisfies the prompt and no
         # L3 query happens, so diagnostics never repeat a previous Step's list.
         self.history_admission_gate.begin_step(step)
+        on_open_vocab_fallback = None
+        if self.open_vocab_fallback is not None:
+            self.open_vocab_fallback.begin_step(step)
+
+            def _on_open_vocab_fallback(state: dict[str, object]):
+                # The on-demand builder records its candidate count before the
+                # Prompt result exists.  Use it so an L3 candidate rejected by
+                # the budget is still treated as original C memory, not as an
+                # invitation for OVF.
+                l3_diagnostic = (
+                    dict(self.last_l3_query_diagnostic)
+                    if on_demand_builder is not None else {}
+                )
+                l3_candidate_count = max(
+                    int(state.get("l3_candidate_count", 0) or 0),
+                    int(l3_diagnostic.get("candidate_count", 0) or 0),
+                )
+                l3_budget_excluded = bool(
+                    state.get("l3_prompt_budget_excluded", False)
+                    or l3_diagnostic.get("prompt_budget_excluded", False)
+                )
+                l3_skipped_reason = l3_diagnostic.get("skipped_reason")
+                try:
+                    return self.open_vocab_fallback.evaluate(
+                        step=step,
+                        instruction=instruction,
+                        rgb=rgb,
+                        c_group_context_present=bool(
+                            state.get("c_group_context_present", False)
+                        ),
+                        c_group_has_candidate=bool(
+                            state.get("c_group_has_candidate", False)
+                        ),
+                        l1_status=state.get("l1_status"),
+                        l3_candidate_count=l3_candidate_count,
+                        l3_prompt_budget_excluded=l3_budget_excluded,
+                        l3_skipped_reason=(
+                            str(l3_skipped_reason)
+                            if isinstance(l3_skipped_reason, str) else None
+                        ),
+                    )
+                except Exception as exc:  # noqa: BLE001 - OVF must never break C
+                    logger.warning(
+                        "OVF callback failed at step=%s; keeping the C group "
+                        "context: %s", step, exc, exc_info=True,
+                    )
+                    return None, {
+                        "ovf_enabled": True,
+                        "ovf_triggered": False,
+                        "ovf_skip_reason": "callback_error",
+                        "ovf_error": f"{type(exc).__name__}: {exc}",
+                        "ovf_step": step,
+                        "ovf_c_group_context_present": bool(
+                            state.get("c_group_context_present", False)
+                        ),
+                        "ovf_c_group_has_candidate": bool(
+                            state.get("c_group_has_candidate", False)
+                        ),
+                        "ovf_l1_status": state.get("l1_status"),
+                        "ovf_l3_skipped_reason": l3_skipped_reason,
+                        "ovf_actual_injection": False,
+                    }
+
+            on_open_vocab_fallback = _on_open_vocab_fallback
         token_limited = token_budget is not None and token_budget.available
         fusion = (
             self.prompt_local_graph_fusion
@@ -983,6 +1066,7 @@ class MemoryManager:
             on_demand_source=on_demand_source,
             on_demand_empty_reason=on_demand_empty_reason,
             on_demand_context_source=on_demand_context_source,
+            on_open_vocab_fallback=on_open_vocab_fallback,
         )
         l1_status = (
             result.diagnostics.get("layers", {}).get("l1", {}).get("build_status")
@@ -1034,6 +1118,18 @@ class MemoryManager:
         self._prompt_context_pending = result.local_graph_pending
         self._prompt_context_pending_ids = frozenset(result.l1_evidence_ids)
         return result
+
+    def ovf_diagnostics(self) -> dict:
+        """Return the current Step's OVF audit without changing any state."""
+        if self.open_vocab_fallback is None:
+            return {}
+        return self.open_vocab_fallback.diagnostics()
+
+    def finalize_ovf_diagnostics(self, visible_evidence_ids: list[str]) -> dict:
+        """Confirm OVF visibility through the existing final Prompt audit."""
+        if self.open_vocab_fallback is None:
+            return {}
+        return self.open_vocab_fallback.finalize_injection(visible_evidence_ids)
 
     def confirm_prompt_context(self, evidence_ids: list[str], *, step: int) -> None:
         """Record an injected selection only after the prompt proves it.
@@ -3260,6 +3356,8 @@ class MemoryManager:
             self.last_adaptive_l3_diagnostic = {}
             self.last_local_graph_status = "not_attempted"
             self.last_l3_query_diagnostic = {}
+            if self.open_vocab_fallback is not None:
+                self.open_vocab_fallback.close_episode()
             self.last_episode_l3_query_stats = (
                 self.l3_query_stats_summary()
                 if self.spatial_l3_config.mode in {

@@ -190,6 +190,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run detection at step 0 and every N steps thereafter (default: 5).",
     )
     p.add_argument(
+        "--memory_ovf_enabled", action="store_true",
+        help="Enable on-demand YOLO-World current-RGB fallback after the C-group "
+             "memory path produced no usable context (default: off).",
+    )
+    p.add_argument(
+        "--memory_ovf_model_path", default=_DEFAULTS.memory.ovf_model_path,
+        help="Local yolov8s-worldv2.pt weights; required when --memory_ovf_enabled.",
+    )
+    p.add_argument(
+        "--memory_ovf_device", default=_DEFAULTS.memory.ovf_device,
+        help="YOLO-World inference device (default: cpu, keeping GPU memory for vLLM/Grounder).",
+    )
+    p.add_argument(
         "--memory_place_enabled", action="store_true",
         help="Enable DINOv2 visual place graph in hierarchical long memory (default: off).",
     )
@@ -506,6 +519,9 @@ def config_from_args(args: argparse.Namespace) -> HabitatEvalConfig:
             extractor_device=args.memory_extractor_device,
             extractor_confidence=args.memory_extractor_confidence,
             extract_every_n_steps=args.memory_extract_every_n_steps,
+            ovf_enabled=args.memory_ovf_enabled,
+            ovf_model_path=args.memory_ovf_model_path,
+            ovf_device=args.memory_ovf_device,
             place_enabled=args.memory_place_enabled,
             place_model_path=args.memory_place_model_path,
             place_extract_every_n_steps=args.memory_place_extract_every_n_steps,

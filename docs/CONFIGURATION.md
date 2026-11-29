@@ -576,6 +576,39 @@ Token audit. A missing geometric candidate falls back to the original Local
 Graph candidate path; an empty/failed final prompt falls back to the original
 LightNav sample.
 
+### On-demand Open-Vocabulary Fallback (C+OVF)
+
+`--memory_ovf_enabled` adds one current-RGB YOLO-World fallback to the
+`l1_original_only` C arm described in
+[OPEN_VOCAB_FALLBACK.md](research/OPEN_VOCAB_FALLBACK.md). It runs only when
+the complete original C path — including the on-demand L3 query and the
+`once_per_object` gate — produced zero candidates at the final memory-context
+boundary. A C-group context that exists but is rejected by the Prompt/token
+budget suppresses OVF; no second model-input build is attempted. OVF never
+writes the spatial map, never mints an L1/L3 Evidence ID, never enters the
+adopted `object_id` set and never claims OCR.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--memory_ovf_enabled` | off | Enable the C+OVF diagnostic arm |
+| `--memory_ovf_model_path FILE` | empty | Local `yolov8s-worldv2.pt`; required when enabled; never downloaded |
+| `--memory_ovf_device` | `cpu` | YOLO-World device; CPU keeps GPU memory for vLLM and the Grounder |
+
+OVF requires the C arm's `--memory_extractor yolo11`,
+`--memory_enabled`, `--local_graph_enabled`,
+`--memory_prompt_mode l1_original_only`,
+`--spatial_l3_mode geometry_on_demand` and
+`--spatial_l3_history_admission_mode once_per_object`.  The detector reuses
+`--memory_extract_every_n_steps` (default 5) and
+`--memory_extractor_confidence` (initial 0.25); the threshold is an initial
+experiment setting, not a calibrated YOLO-World probability. Queries are parsed
+once per Episode from the existing instruction landmarks, legality-filtered,
+de-duplicated and capped at 8; `set_classes()` is called once per Episode. The
+first missing local model, `clip` package or CLIP `ViT-B-32.pt` weight fails at
+startup instead of silently running a non-OVF arm. Diagnostics are written as
+the independent `ovf_*` fields listed in
+[OPEN_VOCAB_FALLBACK.md](research/OPEN_VOCAB_FALLBACK.md).
+
 ### L1 + L3 prompt organization (`--memory_prompt_mode`)
 
 `--memory_prompt_mode` selects how the existing L1 short-term detector memory

@@ -937,6 +937,7 @@ class TrajVocabVLNCEPolicy:
             result = manager.build_prompt_context(
                 step=step, instruction=self.instruction, events=events,
                 rgb_width=int(obs["rgb"].shape[1]), frame=frame,
+                rgb=obs["rgb"],
                 token_budget=token_budget, budget_failure=budget_failure,
             )
         except Exception as exc:  # noqa: BLE001
@@ -1208,6 +1209,11 @@ class TrajVocabVLNCEPolicy:
             manager.confirm_prompt_context(visible_ids, step=step)
         else:
             manager.discard_prompt_context()
+        # OVF is current-RGB evidence, not L3 history.  Its only confirmation is
+        # the existing final Prompt audit: the OVF Evidence ID must be among the
+        # records the audit recovered from the model's input tokens.
+        ovf_finalize = getattr(manager, "finalize_ovf_diagnostics", None)
+        ovf_diagnostic = ovf_finalize(visible_ids) if callable(ovf_finalize) else {}
         admission_reader = getattr(manager, "history_admission_diagnostics", None)
         history_admission = (
             admission_reader() if callable(admission_reader) else {}
@@ -1231,6 +1237,8 @@ class TrajVocabVLNCEPolicy:
                 ):
                     historical_ids.append(evidence_id)
         prompt_context = dict(result_diagnostics)
+        if ovf_diagnostic:
+            prompt_context["ovf"] = ovf_diagnostic
         budget_diagnostics = dict(prompt_context.get("budget", {}) or {})
         if token_budget is not None:
             if memory_tokens_injected is not None:
@@ -1326,6 +1334,7 @@ class TrajVocabVLNCEPolicy:
             ),
             "prompt_context": prompt_context,
             "model_input_diagnostic": dict(model_input) if checked else None,
+            "ovf": ovf_diagnostic,
             **history_admission,
         }
         if "l3_query_stats" in prompt_context:
