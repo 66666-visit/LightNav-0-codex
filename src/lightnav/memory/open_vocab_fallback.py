@@ -64,10 +64,77 @@ _ATTRIBUTE_GAP_WORDS = frozenset({
 _TRAILING_CONNECTOR_WORDS = frozenset({
     "covered", "surrounded", "made", "painted", "decorated", "lined",
     "filled", "with", "in", "on", "of", "that", "which", "has", "have",
-    "having", "and", "or",
+    "having", "and", "or", "again",
 })
 _RELATIVE_OR_ORDER_WORDS = _SPATIAL_NOUNS | _OBJECT_MODIFIERS
 _NEGATIONS = frozenset({"not", "no", "never", "without"})
+_NEGATION_CUES = frozenset({
+    "not", "no", "never", "without", "none", "neither", "nor", "cannot",
+    "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "wont",
+    "cant", "couldnt", "shouldnt", "wouldnt",
+})
+#: Explicit "this text is printed on the object" introductions.  A phrase that
+#: contains one may be split into a physical prefix plus an unverified text
+#: constraint; characters are never removed without such a marker.
+_TEXT_MARKER_RE = re.compile(
+    r"\b(saying|says|say|reads|read|reading|written|labeled|labelled|marked)\b",
+    re.IGNORECASE,
+)
+#: Closed-class words that cannot carry a physical-object query on their own.
+_FUNCTION_WORDS = frozenset({
+    "am", "is", "are", "was", "were", "be", "been", "being",
+    "will", "would", "shall", "should", "could", "may", "might",
+    "must", "do", "does", "did", "done", "doing", "has", "have", "had",
+    "having", "where", "which", "who", "whom", "whose", "what", "how",
+    "why", "if", "because", "though", "although", "unless", "while", "when",
+    "just", "really", "very", "also", "too", "only", "even", "there", "here",
+    "now", "today", "later", "soon", "already", "still",
+})
+#: Observation verbs; standalone forms are commands, not detector classes.
+_OBSERVATION_VERBS = frozenset({
+    "see", "sees", "seen", "seeing", "notice", "notices", "noticed",
+    "saying", "says", "say", "reads", "read", "reading", "written",
+    "labeled", "labelled", "marked", "writing", "writes",
+})
+#: Speech/reading verbs are verbs even inside a multi-word parser run.  The
+#: remaining observation words can also be physical modifiers ("notice board",
+#: "reading room", "marked door"), so only their standalone form is rejected.
+_SPEECH_VERBS = frozenset({
+    "say", "says", "saying", "reads", "read", "see", "sees", "seen", "seeing",
+})
+#: Bare route/abstract nouns are not physical objects a detector can localize.
+_ROUTE_NOUNS = frozenset({"path", "way", "route"})
+#: Modifiers that make "way" a route description rather than a physical
+#: compound such as "entry way", "hall way" or "stair way".
+_ROUTE_QUALIFIERS = frozenset({
+    "correct", "wrong", "right", "left", "shortest", "fastest", "longest",
+    "short", "long", "same", "other", "proper", "best", "good", "quick",
+    "quickest", "direct", "easiest", "only",
+})
+#: Generic nouns that need a physical head elsewhere in the phrase.
+_GENERIC_NON_ENTITY_NOUNS = frozenset({
+    "set", "sets", "thing", "things", "stuff", "object", "objects", "item", "items",
+    "place", "places", "spot", "spots", "one", "ones",
+})
+#: Only these two-letter tokens are accepted as physical labels; every other
+#: two-letter token without a grammatical role is treated as a fragment.
+_SHORT_ENTITY_WORDS = frozenset({"tv", "pc", "ac"})
+_MODAL_WORDS = frozenset({
+    "can", "may", "might", "must", "will", "would", "shall", "should", "could",
+})
+_NEGATION_SCOPE_WORDS = 8
+#: Leading modifiers can be glued to a physical phrase by the parser.
+_LEADING_MODIFIER_WORDS = frozenset({
+    "only", "just", "really", "very", "also", "too", "even",
+})
+#: A copula after a legal physical prefix is grammar, not the object name.
+_COPULA_WORDS = frozenset({
+    "is", "are", "was", "were", "be", "been", "being", "has", "have", "had",
+})
+#: Plural-only heads: a naive suffix strip would create a non-word.
+_PLURAL_ONLY_HEADS = frozenset({
+    "shorts", "pants", "trousers", "scissors", "pliers", "tongs", "clothes",
+})
 _MAX_QUERY_CHARS = 64
 _MAX_QUERY_WORDS = 12
 
@@ -145,11 +212,15 @@ class OpenVocabDetector(Protocol):
 
 @dataclass(frozen=True)
 class OpenVocabQuerySet:
-    """Verbatim queries accepted from one Episode instruction."""
+    """Bounded queries and the audit trail of every source occurrence."""
 
     queries: tuple[str, ...]
     rejected: tuple[dict[str, Any], ...]
     source: str
+    accepted: tuple[dict[str, Any], ...] = ()
+    negated: tuple[dict[str, Any], ...] = ()
+    text_constraints: tuple[dict[str, Any], ...] = ()
+    ambiguities: tuple[dict[str, Any], ...] = ()
 
 
 def _clean_phrase(value: str) -> str:
@@ -167,8 +238,53 @@ def _query_words(phrase: str) -> list[str]:
     return [match.group(0).casefold() for match in _QUERY_TOKEN_RE.finditer(phrase)]
 
 
+def _strip_leading_determiners(phrase: str) -> str:
+    """Drop leading ``the/a/an`` from a recovered phrase, never from its head."""
+    words = list(_QUERY_TOKEN_RE.finditer(phrase))
+    while len(words) > 1 and words[0].group(0).casefold() in _DETERMINERS:
+        phrase = phrase[words[0].end():].lstrip()
+        words = list(_QUERY_TOKEN_RE.finditer(phrase))
+    return phrase
+
+
+def _leading_modifier_prefix(phrase: str) -> str | None:
+    """Strip leading intensifiers/adverbs from a physical phrase."""
+    candidate = _strip_leading_determiners(phrase)
+    words = list(_QUERY_TOKEN_RE.finditer(candidate))
+    changed = False
+    while words and words[0].group(0).casefold() in _LEADING_MODIFIER_WORDS:
+        candidate = candidate[words[0].end():].lstrip()
+        words = list(_QUERY_TOKEN_RE.finditer(candidate))
+        changed = True
+    if not changed or not candidate:
+        return None
+    return _strip_leading_determiners(_clean_phrase(candidate))
+
+
+def _copula_prefix(phrase: str) -> str | None:
+    """Return the legal physical prefix before a copula/auxiliary."""
+    words = list(_QUERY_TOKEN_RE.finditer(phrase))
+    for index, word in enumerate(words):
+        if word.group(0).casefold() not in _COPULA_WORDS:
+            continue
+        if index == 0:
+            return None
+        prefix = _strip_leading_determiners(
+            _clean_phrase(phrase[:word.start()])
+        )
+        return prefix or None
+    return None
+
+
 def _legality_reason(phrase: str, instruction: str) -> str | None:
-    """Return a rejection reason, or ``None`` for a legal verbatim object query."""
+    """Return a rejection reason, or ``None`` for a legal verbatim object query.
+
+    The filter is intentionally lexical and closed-class.  It rejects phrases
+    that cannot denote a physical object (actions, function words, fragments,
+    route descriptions, relative order concepts, printed text) but it does not
+    carry a list of valid object categories, so architectural landmarks such as
+    ``room``, ``hallway``, ``wall``, ``floor`` and ``ceiling`` stay legal.
+    """
     if not phrase:
         return "empty_query"
     if phrase not in instruction:
@@ -181,17 +297,57 @@ def _legality_reason(phrase: str, instruction: str) -> str | None:
         return "no_object_content"
     if len(words) > _MAX_QUERY_WORDS:
         return "too_many_words"
-    if any(word in _VERBS for word in words):
+    if len(words) > 1 and words[0] in _SPEECH_VERBS and _TEXT_MARKER_RE.search(phrase):
+        return "textual_content_not_physical_object"
+    if any(word in _VERBS or word in _SPEECH_VERBS for word in words):
         return "action_word"
+    if len(words) == 1 and words[0] in _OBSERVATION_VERBS:
+        return "action_word"
+    if len(words) == 1 and words[0] in _MODAL_WORDS:
+        return "function_word"
+    if (
+        len(words) > 1
+        and words[0] in _MODAL_WORDS
+        and (
+            words[1] in _VERBS
+            or words[1] in _SPEECH_VERBS
+            or words[1] in _COPULA_WORDS
+        )
+    ):
+        return "function_word"
     if any(word in _CONJUNCTIONS for word in words):
         return "conjunction"
-    if any(word in _NEGATIONS for word in words):
+    if any(word in _NEGATIONS or word in _NEGATION_CUES for word in words):
         return "negation"
+    if any(word in _FUNCTION_WORDS for word in words):
+        return "function_word"
+    if any(word in _GENERIC_NON_ENTITY_NOUNS for word in words):
+        return "non_entity_noun"
+    if words[-1] in _ROUTE_NOUNS:
+        if words[-1] == "way" and len(words) > 1:
+            prefix_words = words[:-1]
+            if not all(
+                word in _ROUTE_QUALIFIERS
+                or word in _FUNCTION_WORDS
+                or word in _DETERMINERS
+                or word in _PREPOSITIONS
+                for word in prefix_words
+            ):
+                # "entry way", "hall way", "stair way" are physical compounds,
+                # not a route ("the correct way").  Unknown heads are kept
+                # conservatively instead of being rejected as route text.
+                return None
+        return "route_description"
     if any(word in _RELATIVE_OR_ORDER_WORDS for word in words):
         return "relative_spatial_or_order_concept"
     if any(any(char.isdigit() for char in word) for word in words):
         return "textual_content_not_physical_object"
-    if any(len(word) >= 2 and word.isupper() for word in raw_words):
+    if any(
+        len(word) >= 2
+        and word.isupper()
+        and word.casefold() not in _SHORT_ENTITY_WORDS
+        for word in raw_words
+    ):
         # All-uppercase tokens are text on a sign, not a detector class;
         # YOLO-World has no reliable OCR and must not imply that it read it.
         # Acronym-only visual labels are rejected conservatively as well.
@@ -199,12 +355,32 @@ def _legality_reason(phrase: str, instruction: str) -> str | None:
     if any(word in _PREPOSITIONS for word in words[:1] + words[-1:]):
         return "relation_not_object"
     if all(
-        word in _DETERMINERS or word in _PREPOSITIONS
+        word in _DETERMINERS or word in _PREPOSITIONS or word in _FUNCTION_WORDS
         for word in words
     ):
         return "no_object_content"
     if not any(len(word) >= 2 and word.isalpha() for word in words):
         return "no_object_content"
+    for word in words:
+        if (
+            len(word) == 1
+            and word not in _DETERMINERS
+            and word not in _PREPOSITIONS
+            and word not in _CONJUNCTIONS
+            and word not in _FUNCTION_WORDS
+        ):
+            return "fragment"
+        if (
+            len(word) == 2
+            and word not in _SHORT_ENTITY_WORDS
+            and word not in _DETERMINERS
+            and word not in _PREPOSITIONS
+            and word not in _CONJUNCTIONS
+            and word not in _FUNCTION_WORDS
+        ):
+            # "patha nd", "teh" fragments: a short unknown token cannot be the
+            # only evidence that a noun is a legal detector class.
+            return "fragment"
     return None
 
 
@@ -244,71 +420,781 @@ def _combined_attribute_phrase(
     return instruction[start:end]
 
 
-def extract_open_vocab_queries(
-    instruction: str, *, max_queries: int = MAX_QUERIES,
-) -> OpenVocabQuerySet:
-    """Extract bounded, verbatim OVF queries using the existing landmark parser.
+@dataclass
+class _QuerySource:
+    """One parser-derived occurrence before legality, negation and de-duplication."""
 
-    The parser itself is never modified.  This function only rejects candidates
-    that are not exact instruction spans, are pure action/relation/ordinal
-    phrases, or contain a direction/order concept that a detector cannot verify.
+    phrase: str
+    source_phrase: str
+    span: tuple[int, int]
+    landmark_order: int
+    navigation_role: str
+    role: str
+    group: str
+    kind: str
+    target_eligible: bool
+    derivation: str
+
+
+@dataclass
+class _QueryCandidate:
+    """One legal query occurrence; priority is assigned after target recovery."""
+
+    query: str
+    source_phrase: str
+    span: tuple[int, int]
+    landmark_order: int
+    navigation_role: str
+    role: str
+    group: str
+    kind: str
+    target_eligible: bool
+    derivation: str
+    priority: int = 0
+    source_priority: int = 0
+
+
+_PRIORITY_FINAL_TARGET = 1
+_PRIORITY_FINAL_REFERENCE = 2
+_PRIORITY_FINAL_FALLBACK = 3
+_PRIORITY_INTERMEDIATE = 4
+_PRIORITY_HEAD_FALLBACK = 5
+_PRIORITY_LABELS = {
+    _PRIORITY_FINAL_TARGET: "final_target",
+    _PRIORITY_FINAL_REFERENCE: "final_target_reference_or_attribute",
+    _PRIORITY_FINAL_FALLBACK: "conservative_final_fallback",
+    _PRIORITY_INTERMEDIATE: "intermediate_landmark",
+    _PRIORITY_HEAD_FALLBACK: "head_or_singular_fallback",
+}
+_KIND_RANK = {"target": 0, "combined": 1, "reference": 2, "recovered": 3, "fallback": 4}
+_GENERIC_REGION_NOUNS = frozenset({"room", "house", "home"})
+
+
+def _phrase_span_in(
+    instruction: str, span: tuple[int, int], phrase: str,
+) -> tuple[int, int]:
+    """Locate the legal phrase inside a parser reference span, if possible."""
+    start, end = int(span[0]), int(span[1])
+    found = instruction.find(phrase, start, end)
+    if found >= 0:
+        return found, found + len(phrase)
+    # Do not search before ``start``: that could attach this occurrence's
+    # negation or priority to an earlier mention of the same phrase.
+    # Never search past the source occurrence; a later mention must not lend
+    # its span (and therefore its negation/priority) to this one.
+    return start, start + len(phrase)
+
+
+def _record_rejection(
+    rejected: list[dict[str, Any]],
+    rejected_seen: set[tuple[Any, ...]],
+    *,
+    query: str,
+    reason: str,
+    span: tuple[int, int],
+    **extra: Any,
+) -> None:
+    item: dict[str, Any] = {
+        "query": query,
+        "reason": reason,
+        "span": [int(span[0]), int(span[1])],
+    }
+    item.update(extra)
+    key = (query, reason, int(span[0]), int(span[1]))
+    if key in rejected_seen:
+        return
+    rejected_seen.add(key)
+    rejected.append(item)
+
+
+def _negation_scope(
+    instruction: str, span: tuple[int, int],
+    landmark_spans: Sequence[tuple[int, int]] = (),
+) -> dict[str, Any] | None:
+    """Return the local negation cue that governs this exact occurrence.
+
+    Scope ends at punctuation, a clause connector, an intervening verb, or an
+    earlier parser landmark (the cue already attached to that object).  This
+    deliberately stays narrow: only a verb-blocked cue is recorded as
+    ambiguous; scope that clearly ended is not widened.
     """
-    if not isinstance(instruction, str):
-        raise TypeError("instruction must be a string")
-    parsed = parse_instruction_landmarks(instruction)
-    candidates: list[tuple[int, int, str]] = []
-    for landmark in parsed.ordered_landmarks:
-        target = _clean_phrase(landmark.target_object)
+    start = int(span[0])
+    boundary = max(instruction.rfind(char, 0, start) for char in ".!?;,")
+    segment = instruction[boundary + 1:start]
+    tokens = list(_QUERY_TOKEN_RE.finditer(segment))
+    cue_index = None
+    cue_word = ""
+    for index in range(len(tokens) - 1, -1, -1):
+        word = tokens[index].group(0).casefold().replace("'", "")
+        if word in _NEGATION_CUES:
+            cue_index = index
+            cue_word = word
+            break
+    if cue_index is not None:
+        between = [
+            token.group(0).casefold()
+            for token in tokens[cue_index + 1:]
+        ]
+        blocked_by_verb = any(
+            word in _VERBS or word in _OBSERVATION_VERBS
+            for word in between
+        )
+        blocked_by_connector = any(
+            word in _CONJUNCTIONS for word in between
+        )
+        cue = tokens[cue_index]
+        scope = {
+            "cue": cue_word,
+            "cue_span": [boundary + 1 + cue.start(), boundary + 1 + cue.end()],
+        }
+        if len(between) <= _NEGATION_SCOPE_WORDS:
+            if blocked_by_verb or blocked_by_connector:
+                # A verb can make the cue govern a whole clause ("do not enter
+                # the room with the red carpet"); a conjunction can coordinate
+                # a negated list.  Both are ambiguous, so keep the candidate
+                # and record why the filter did not act.
+                return {
+                    **scope,
+                    "negated": False,
+                    "ambiguous": True,
+                    "blocked": True,
+                    "between_words": len(between),
+                }
+            cue_end = boundary + 1 + cue.end()
+            earlier_landmark = any(
+                cue_end <= int(span_start)
+                and int(span_end) <= start
+                for span_start, span_end in landmark_spans
+            )
+            if not earlier_landmark:
+                return {**scope, "negated": True}
+            # "No red carpet in the hallway": the cue already attached to the
+            # earlier landmark, so it does not govern this one.
+            return None
+    # "the red carpet is not here": a simple postposed copula is unambiguous.
+    tail = instruction[int(span[1]):int(span[1]) + 40]
+    tail_tokens = list(_QUERY_TOKEN_RE.finditer(tail))[:2]
+    if tail_tokens:
+        first = tail_tokens[0].group(0).casefold().replace("'", "")
+        if first in {"isnt", "arent", "wasnt", "werent", "dont", "doesnt", "didnt"}:
+            return {
+                "cue": first,
+                "cue_span": [
+                    int(span[1]) + tail_tokens[0].start(),
+                    int(span[1]) + tail_tokens[0].end(),
+                ],
+                "negated": True,
+            }
+    if len(tail_tokens) == 2:
+        first = tail_tokens[0].group(0).casefold().replace("'", "")
+        second = tail_tokens[1].group(0).casefold().replace("'", "")
+        if (
+            first in {"is", "are", "was", "were"}
+            and second in _NEGATION_CUES
+        ):
+            return {
+                "cue": second,
+                "cue_span": [
+                    int(span[1]) + tail_tokens[1].start(),
+                    int(span[1]) + tail_tokens[1].end(),
+                ],
+                "negated": True,
+            }
+    return None
+
+
+def _text_recovery(
+    instruction: str, span: tuple[int, int],
+) -> tuple[str, tuple[int, int], dict[str, Any]] | None:
+    """Split ``physical object saying "TEXT"`` without claiming OCR.
+
+    Only an explicit text-introduction marker authorizes the split; uppercase
+    words or digits elsewhere are not truncated.  The printed text is returned
+    as an unverified constraint, never as a detector class.
+    """
+    start, end = int(span[0]), int(span[1])
+    window_end = min(len(instruction), end + 80)
+    window = instruction[start:window_end]
+    # The marker must occur inside the parser's own span.  A later sentence may
+    # describe a different object and must not authorize truncating this one.
+    marker = _TEXT_MARKER_RE.search(instruction[start:end])
+    if marker is None:
+        return None
+    prefix = _strip_leading_determiners(
+        _clean_phrase(window[:marker.start()])
+    )
+    if not prefix:
+        return None
+    prefix_offset = window.find(prefix)
+    if prefix_offset < 0:
+        prefix_offset = 0
+    suffix = window[marker.end():]
+    suffix_tokens = list(_QUERY_TOKEN_RE.finditer(suffix))
+    if (
+        suffix_tokens
+        and marker.group(0).casefold() in {"marked", "labeled", "labelled", "written"}
+        and suffix_tokens[0].group(0).casefold() in {
+            "with", "on", "by", "in", "using", "for", "at",
+        }
+    ):
+        # "wall marked with paint" is a physical attribute, not printed text.
+        return (
+            prefix,
+            (start + prefix_offset, start + prefix_offset + len(prefix)),
+            {
+                "text": "",
+                "marker": marker.group(0),
+                "source_phrase": prefix,
+                "text_marker_phrase": window[:marker.end()].strip(),
+                "span": [start + marker.end(), start + marker.end()],
+                "verified": False,
+                "ocr": False,
+            },
+        )
+    quoted = re.search(r"""["“”]([^"“”]{1,64})["“”]""", suffix)
+    if quoted is not None:
+        text = quoted.group(1).strip()
+        text_offset = marker.end() + quoted.start(1)
+    else:
+        raw = re.split(r"[.!?;,]", suffix, maxsplit=1)[0]
+        raw = re.split(
+            r"\b(?:and|then|or|but|stop|wait|turn|go|walk|continue|proceed|"
+            r"on|in|at|by|near|with|to|of|for|from|now|today|later|soon|"
+            r"again|already|still)\b",
+            raw, maxsplit=1, flags=re.IGNORECASE,
+        )[0]
+        text = _clean_phrase(raw)
+        text_offset = marker.end()
+        if text:
+            found = suffix.find(text)
+            if found >= 0:
+                text_offset += found
+    constraint: dict[str, Any] = {
+        "text": text,
+        "marker": marker.group(0),
+        "source_phrase": prefix,
+        "text_marker_phrase": window[:marker.end()].strip(),
+        "span": [start + text_offset, start + text_offset + len(text)],
+        "verified": False,
+        "ocr": False,
+    }
+    return (
+        prefix,
+        (start + prefix_offset, start + prefix_offset + len(prefix)),
+        constraint,
+    )
+
+
+def _route_recovery(phrase: str) -> str | None:
+    """Recover ``red carpet path`` -> ``red carpet`` when the head is a route."""
+    matches = list(_QUERY_TOKEN_RE.finditer(phrase))
+    if len(matches) < 2:
+        return None
+    if matches[-1].group(0).casefold() not in _ROUTE_NOUNS:
+        return None
+    prefix = _strip_leading_determiners(
+        _clean_phrase(phrase[:matches[-1].start()])
+    )
+    if len(_query_words(prefix)) < 2:
+        return None
+    return prefix
+
+
+def _singularize(word: str) -> str:
+    """Apply only explicit English plural -> singular morphology."""
+    lower = word.casefold()
+    if not lower.isalpha():
+        return word
+    if lower in _PLURAL_ONLY_HEADS:
+        return word
+    if lower.endswith("ies") and len(lower) > 4:
+        return f"{word[:-3]}y"
+    if lower.endswith(("ches", "shes", "sses", "xes", "zes")):
+        return word[:-2]
+    if (
+        lower.endswith("s")
+        and len(lower) > 3
+        and not lower.endswith(("ss", "us", "is", "as", "os", "ses", "ves", "thes"))
+    ):
+        # The excluded endings include irregular or ambiguous plurals
+        # (houses, knives, clothes) where a naive suffix strip would mint a
+        # non-word.  A plural head remains a legal detector label by itself.
+        return word[:-1]
+    return word
+
+
+def _head_fallback(phrase: str) -> tuple[str, str] | None:
+    """Return at most one head/singular query for a legal physical entity."""
+    matches = list(_QUERY_TOKEN_RE.finditer(phrase))
+    if not matches:
+        return None
+    words = [match.group(0) for match in matches]
+    head = words[-1]
+    head_lower = head.casefold()
+    if (
+        head_lower in _FUNCTION_WORDS
+        or head_lower in _VERBS
+        or head_lower in _OBSERVATION_VERBS
+        or head_lower in _CONJUNCTIONS
+        or head_lower in _PREPOSITIONS
+        or head_lower in _DETERMINERS
+        or head_lower in _GENERIC_NON_ENTITY_NOUNS
+        or head_lower in _GENERIC_REGION_NOUNS
+        or head_lower in _ROUTE_NOUNS
+        or head_lower in _RELATIVE_OR_ORDER_WORDS
+    ):
+        return None
+    if len(words) == 1:
+        singular = _singularize(head)
+        if singular.casefold() == phrase.casefold():
+            return None
+        return singular, "singular"
+    singular = _singularize(head)
+    derivation = "head_noun" if singular.casefold() == head.casefold() else "head_noun_singular"
+    query = singular
+    if len(query) < 3 and query.casefold() not in _SHORT_ENTITY_WORDS:
+        return None
+    if query.casefold() == phrase.casefold():
+        return None
+    return query, derivation
+
+
+def _candidate_sources(
+    instruction: str, parsed: Any,
+) -> list[_QuerySource]:
+    """Build parser-derived occurrences before any filtering or de-duplication."""
+    ordered = parsed.ordered_landmarks
+    final_landmark = next(
+        (landmark for landmark in reversed(ordered)
+         if landmark.navigation_role == "final"),
+        None,
+    )
+    sources: list[_QuerySource] = []
+    for landmark in ordered:
         base_span = (
             getattr(landmark, "target_object_span", None)
-            or getattr(landmark, "target_span", None)
+            or landmark.target_span
         )
-        target_start = int(base_span[0]) if base_span is not None else int(
-            landmark.target_span[0]
+        start, end = int(base_span[0]), int(base_span[1])
+        is_final = (
+            final_landmark is not None
+            and landmark.landmark_order == final_landmark.landmark_order
+        )
+        hosted_by_final = (
+            final_landmark is not None
+            and landmark.host_index == final_landmark.index
+        )
+        target_group = (
+            "final_target" if is_final
+            else "final_reference" if hosted_by_final
+            else "other"
+        )
+        reference_group = (
+            "final_reference" if (is_final or hosted_by_final) else "other"
         )
         combined = _combined_attribute_phrase(instruction, landmark)
         if combined:
-            candidates.append((target_start, 0, combined))
+            sources.append(_QuerySource(
+                phrase=combined,
+                source_phrase=combined,
+                span=(start, start + len(combined)),
+                landmark_order=landmark.landmark_order,
+                navigation_role=landmark.navigation_role,
+                role=landmark.role,
+                group=target_group,
+                kind="combined",
+                target_eligible=landmark.role == "target",
+                derivation="attribute_combination",
+            ))
+        target = _clean_phrase(landmark.target_object)
         if target:
-            candidates.append((target_start, 1, target))
-        for phrase in getattr(landmark, "reference_objects", ()) or ():
-            cleaned = _clean_phrase(phrase)
-            if cleaned:
-                candidates.append((target_start, 2, cleaned))
+            sources.append(_QuerySource(
+                phrase=target,
+                source_phrase=landmark.target_object,
+                span=(start, end),
+                landmark_order=landmark.landmark_order,
+                navigation_role=landmark.navigation_role,
+                role=landmark.role,
+                group=target_group,
+                kind="target",
+                target_eligible=landmark.role == "target",
+                derivation="parser_target",
+            ))
+        references = tuple(getattr(landmark, "reference_objects", ()) or ())
+        reference_spans = tuple(
+            getattr(landmark, "reference_spans", ()) or ()
+        )
+        for index, raw_reference in enumerate(references):
+            cleaned = _clean_phrase(raw_reference)
+            if not cleaned:
+                continue
+            span = (
+                reference_spans[index]
+                if index < len(reference_spans)
+                else (start, end)
+            )
+            sources.append(_QuerySource(
+                phrase=cleaned,
+                source_phrase=raw_reference,
+                span=_phrase_span_in(instruction, span, cleaned),
+                landmark_order=landmark.landmark_order,
+                navigation_role=landmark.navigation_role,
+                role=landmark.role,
+                group=reference_group,
+                kind="reference",
+                target_eligible=False,
+                derivation="parser_reference",
+            ))
+    return sources
 
-    accepted: list[str] = []
+
+def _accepted_detail(candidate: _QueryCandidate) -> dict[str, Any]:
+    return {
+        "query": candidate.query,
+        "source_phrase": candidate.source_phrase,
+        "derivation": candidate.derivation,
+        "priority": candidate.priority,
+        "priority_label": _PRIORITY_LABELS[candidate.priority],
+        "navigation_role": candidate.navigation_role,
+        "landmark_order": candidate.landmark_order,
+        "span": [int(candidate.span[0]), int(candidate.span[1])],
+    }
+
+
+def _normalize_source(
+    source: _QuerySource,
+    instruction: str,
+    *,
+    accepted: list[_QueryCandidate],
+    rejected: list[dict[str, Any]],
+    rejected_seen: set[tuple[Any, ...]],
+    negated: list[dict[str, Any]],
+    text_constraints: list[dict[str, Any]],
+    ambiguities: list[dict[str, Any]],
+    landmark_spans: Sequence[tuple[int, int]],
+) -> None:
+    phrase = _clean_phrase(source.phrase)
+    if not phrase:
+        _record_rejection(
+            rejected, rejected_seen,
+            query=phrase, reason="empty_query", span=source.span,
+            source_phrase=source.source_phrase,
+        )
+        return
+    negation = _negation_scope(instruction, source.span, landmark_spans)
+    if negation is not None and not negation.get("negated"):
+        item = {
+            "query": phrase,
+            "source_phrase": source.source_phrase,
+            "span": [int(source.span[0]), int(source.span[1])],
+            "cue": negation["cue"],
+            "cue_span": negation["cue_span"],
+            "reason": "negation_scope_ambiguous",
+            "blocked": bool(negation.get("blocked")),
+            "between_words": int(negation.get("between_words", 0)),
+        }
+        if item not in ambiguities:
+            ambiguities.append(item)
+    if negation is not None and negation.get("negated"):
+        item = {
+            "query": phrase,
+            "source_phrase": source.source_phrase,
+            "reason": "local_negation_scope",
+            "span": [int(source.span[0]), int(source.span[1])],
+            "cue": negation["cue"],
+            "cue_span": negation["cue_span"],
+        }
+        if item not in negated:
+            negated.append(item)
+        _record_rejection(
+            rejected, rejected_seen,
+            query=phrase, reason="local_negation_scope", span=source.span,
+            cue=negation["cue"], cue_span=negation["cue_span"],
+            source_phrase=source.source_phrase,
+        )
+        return
+
+    reason = _legality_reason(phrase, instruction)
+    recovered = (
+        _text_recovery(instruction, source.span)
+        if source.role == "target" and source.kind in {"target", "combined"}
+        else None
+    )
+    if recovered is not None:
+        prefix, prefix_span, constraint = recovered
+        if _legality_reason(prefix, instruction) is None:
+            has_text = bool(constraint.get("text"))
+            original_reason = (
+                "textual_content_not_physical_object" if has_text
+                else "physical_attribute_prefix"
+            )
+            derivation = "text_prefix" if has_text else "physical_attribute_prefix"
+            _record_rejection(
+                rejected, rejected_seen,
+                query=phrase, reason=original_reason,
+                span=source.span,
+                source_phrase=source.source_phrase,
+                recovered_query=prefix, derivation=derivation,
+            )
+            constraint = dict(constraint)
+            constraint["physical_query"] = prefix
+            if has_text and constraint not in text_constraints:
+                text_constraints.append(constraint)
+            accepted.append(_QueryCandidate(
+                query=prefix,
+                source_phrase=source.source_phrase,
+                span=prefix_span,
+                landmark_order=source.landmark_order,
+                navigation_role=source.navigation_role,
+                role=source.role,
+                group=source.group,
+                kind=source.kind,
+                target_eligible=source.target_eligible,
+                derivation=derivation,
+            ))
+            return
+        _record_rejection(
+            rejected, rejected_seen,
+            query=phrase,
+            reason=(
+                "textual_content_not_physical_object"
+                if constraint.get("text")
+                else "physical_attribute_prefix"
+            ),
+            span=source.span,
+            source_phrase=source.source_phrase,
+            recovered_query=None,
+        )
+        return
+
+    if reason is None:
+        accepted.append(_QueryCandidate(
+            query=phrase,
+            source_phrase=source.source_phrase,
+            span=source.span,
+            landmark_order=source.landmark_order,
+            navigation_role=source.navigation_role,
+            role=source.role,
+            group=source.group,
+            kind=source.kind,
+            target_eligible=source.target_eligible,
+            derivation=source.derivation,
+        ))
+        return
+
+    if reason == "route_description":
+        prefix = _route_recovery(phrase)
+        if prefix is not None:
+            prefix_span = _phrase_span_in(instruction, source.span, prefix)
+            if _legality_reason(prefix, instruction) is None:
+                _record_rejection(
+                    rejected, rejected_seen,
+                    query=phrase, reason=reason, span=source.span,
+                    source_phrase=source.source_phrase,
+                    recovered_query=prefix, derivation="route_prefix",
+                )
+                accepted.append(_QueryCandidate(
+                    query=prefix,
+                    source_phrase=source.source_phrase,
+                    span=prefix_span,
+                    landmark_order=source.landmark_order,
+                    navigation_role=source.navigation_role,
+                    role=source.role,
+                    group=source.group,
+                    kind=source.kind,
+                    target_eligible=source.target_eligible,
+                    derivation="route_prefix",
+                ))
+                return
+
+    if reason == "function_word":
+        for helper, derivation in (
+            (_leading_modifier_prefix, "leading_modifier_prefix"),
+            (_copula_prefix, "copula_prefix"),
+        ):
+            prefix = helper(phrase)
+            if prefix is None or _legality_reason(prefix, instruction) is not None:
+                continue
+            _record_rejection(
+                rejected, rejected_seen,
+                query=phrase, reason=reason, span=source.span,
+                source_phrase=source.source_phrase,
+                recovered_query=prefix, derivation=derivation,
+            )
+            accepted.append(_QueryCandidate(
+                query=prefix,
+                source_phrase=source.source_phrase,
+                span=_phrase_span_in(instruction, source.span, prefix),
+                landmark_order=source.landmark_order,
+                navigation_role=source.navigation_role,
+                role=source.role,
+                group=source.group,
+                kind=source.kind,
+                target_eligible=source.target_eligible,
+                derivation=derivation,
+            ))
+            return
+
+    _record_rejection(
+        rejected, rejected_seen,
+        query=phrase, reason=reason, span=source.span,
+        source_phrase=source.source_phrase,
+    )
+
+
+def extract_open_vocab_queries(
+    instruction: str, *, max_queries: int = MAX_QUERIES,
+) -> OpenVocabQuerySet:
+    """Extract bounded, target-preserving OVF queries from one instruction.
+
+    The existing landmark parser supplies occurrences and roles.  This function
+    then applies occurrence-local negation, recovers physical prefixes from
+    explicit text descriptions, rejects non-entity phrases, assigns the
+    target-preserving budget priority, and only then de-duplicates and caps the
+    final list.  It never changes detection ranking or performs a second model
+    call.
+    """
+    if not isinstance(instruction, str):
+        raise TypeError("instruction must be a string")
+    if not isinstance(max_queries, int) or max_queries < 1:
+        raise ValueError("max_queries must be a positive integer")
+    max_queries = min(max_queries, MAX_QUERIES)
+    parsed = parse_instruction_landmarks(instruction)
+    sources = _candidate_sources(instruction, parsed)
+    landmark_spans: list[tuple[int, int]] = []
+    for landmark in parsed.ordered_landmarks:
+        base_span = (
+            getattr(landmark, "target_object_span", None)
+            or landmark.target_span
+        )
+        landmark_spans.append((int(base_span[0]), int(base_span[1])))
+    accepted: list[_QueryCandidate] = []
     rejected: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    rejected_seen: set[tuple[str, str]] = set()
-    for _start, _priority, phrase in sorted(candidates, key=lambda item: (item[0], item[1])):
-        reason = _legality_reason(phrase, instruction)
-        if reason is None:
-            normalized = phrase.casefold()
-            if normalized in seen:
-                key = (phrase, "duplicate_query")
-                if key not in rejected_seen:
-                    rejected_seen.add(key)
-                    rejected.append({"query": phrase, "reason": "duplicate_query"})
-                continue
-            if len(accepted) >= max_queries:
-                key = (phrase, "query_limit")
-                if key not in rejected_seen:
-                    rejected_seen.add(key)
-                    rejected.append({"query": phrase, "reason": "query_limit"})
-                continue
-            seen.add(normalized)
-            accepted.append(phrase)
-        else:
-            key = (phrase, reason)
-            if key not in rejected_seen:
-                rejected_seen.add(key)
-                rejected.append({"query": phrase, "reason": reason})
+    rejected_seen: set[tuple[Any, ...]] = set()
+    negated: list[dict[str, Any]] = []
+    text_constraints: list[dict[str, Any]] = []
+    ambiguities: list[dict[str, Any]] = []
+    for source in sources:
+        _normalize_source(
+            source, instruction,
+            accepted=accepted, rejected=rejected, rejected_seen=rejected_seen,
+            negated=negated, text_constraints=text_constraints,
+            ambiguities=ambiguities, landmark_spans=landmark_spans,
+        )
+
+    ordered = parsed.ordered_landmarks
+    final_landmark = next(
+        (landmark for landmark in reversed(ordered)
+         if landmark.navigation_role == "final"),
+        None,
+    )
+    if not any(candidate.group == "final_target" for candidate in accepted):
+        # The parser's ``final`` flag is only a last-target heuristic.  If that
+        # group has no legal physical entity (for example a bare "path"), keep
+        # the nearest preceding legal target as a conservative fallback instead
+        # of promoting an arbitrary object or the route word itself.
+        final_order = (
+            final_landmark.landmark_order if final_landmark is not None else None
+        )
+        fallback_candidates = [
+            candidate for candidate in accepted
+            if candidate.target_eligible
+            and candidate.group == "other"
+            and (final_order is None or candidate.landmark_order < final_order)
+        ]
+        if fallback_candidates:
+            fallback_order = max(
+                candidate.landmark_order for candidate in fallback_candidates
+            )
+            for candidate in accepted:
+                if (
+                    candidate.target_eligible
+                    and candidate.group == "other"
+                    and candidate.landmark_order == fallback_order
+                ):
+                    candidate.group = "final_fallback"
+
+    group_priority = {
+        "final_target": _PRIORITY_FINAL_TARGET,
+        "final_reference": _PRIORITY_FINAL_REFERENCE,
+        "final_fallback": _PRIORITY_FINAL_FALLBACK,
+        "other": _PRIORITY_INTERMEDIATE,
+        "head_fallback": _PRIORITY_HEAD_FALLBACK,
+    }
+    for candidate in accepted:
+        candidate.priority = group_priority[candidate.group]
+        candidate.source_priority = candidate.priority
+
+    primary = list(accepted)
+    for candidate in primary:
+        fallback = _head_fallback(candidate.query)
+        if fallback is None:
+            continue
+        fallback_query, derivation = fallback
+        if fallback_query.casefold() not in instruction.casefold():
+            continue
+        accepted.append(_QueryCandidate(
+            query=fallback_query,
+            source_phrase=candidate.query,
+            span=candidate.span,
+            landmark_order=candidate.landmark_order,
+            navigation_role=candidate.navigation_role,
+            role=candidate.role,
+            group="head_fallback",
+            kind="fallback",
+            target_eligible=False,
+            derivation=derivation,
+            priority=_PRIORITY_HEAD_FALLBACK,
+            source_priority=candidate.priority,
+        ))
+
+    accepted.sort(key=lambda candidate: (
+        candidate.priority,
+        candidate.source_priority,
+        candidate.landmark_order,
+        candidate.span[0],
+        _KIND_RANK.get(candidate.kind, 9),
+        candidate.query.casefold(),
+    ))
+    selected: list[_QueryCandidate] = []
+    seen: dict[str, _QueryCandidate] = {}
+    for candidate in accepted:
+        normalized = candidate.query.casefold()
+        if normalized in seen:
+            kept = seen[normalized]
+            _record_rejection(
+                rejected, rejected_seen,
+                query=candidate.query, reason="duplicate_query",
+                span=candidate.span,
+                source_phrase=candidate.source_phrase,
+                kept_query=kept.query,
+                kept_priority=kept.priority,
+                derivation=candidate.derivation,
+            )
+            continue
+        if len(selected) >= max_queries:
+            _record_rejection(
+                rejected, rejected_seen,
+                query=candidate.query, reason="query_limit",
+                span=candidate.span,
+                source_phrase=candidate.source_phrase,
+                priority=candidate.priority,
+                derivation=candidate.derivation,
+            )
+            continue
+        seen[normalized] = candidate
+        selected.append(candidate)
     if not parsed.landmarks:
         rejected.append({"query": "", "reason": "no_parsed_landmarks"})
     return OpenVocabQuerySet(
-        queries=tuple(accepted), rejected=tuple(rejected), source=parsed.source,
+        queries=tuple(candidate.query for candidate in selected),
+        rejected=tuple(rejected),
+        source=parsed.source,
+        accepted=tuple(_accepted_detail(candidate) for candidate in selected),
+        negated=tuple(negated),
+        text_constraints=tuple(text_constraints),
+        ambiguities=tuple(ambiguities),
     )
-
 
 def _preflight_yolo_world_assets(model_path: Path) -> None:
     """Fail before YOLO-World can auto-install CLIP or download text weights."""
@@ -516,7 +1402,11 @@ def _default_diagnostic(config: OpenVocabFallbackConfig, *, step: int | None) ->
         "ovf_triggered": False,
         "ovf_skip_reason": None,
         "ovf_queries": [],
+        "ovf_query_details": [],
         "ovf_rejected_queries": [],
+        "ovf_negated_queries": [],
+        "ovf_unverified_text_constraints": [],
+        "ovf_query_ambiguities": [],
         "ovf_query_source": None,
         "ovf_detection_count": 0,
         "ovf_valid_detection_count": 0,
@@ -561,7 +1451,11 @@ class OpenVocabFallback:
         self.config = config
         self.detector: OpenVocabDetector | None = None
         self._queries: tuple[str, ...] = ()
+        self._query_details: tuple[dict[str, Any], ...] = ()
         self._rejected: tuple[dict[str, Any], ...] = ()
+        self._negated: tuple[dict[str, Any], ...] = ()
+        self._text_constraints: tuple[dict[str, Any], ...] = ()
+        self._ambiguities: tuple[dict[str, Any], ...] = ()
         self._query_source: str | None = None
         self._episode_id: str | None = None
         self._scene_id: str | None = None
@@ -620,7 +1514,11 @@ class OpenVocabFallback:
             self._instruction, max_queries=self.config.max_queries,
         )
         self._queries = query_set.queries
+        self._query_details = query_set.accepted
         self._rejected = query_set.rejected
+        self._negated = query_set.negated
+        self._text_constraints = query_set.text_constraints
+        self._ambiguities = query_set.ambiguities
         self._query_source = query_set.source
         self._last_diagnostic = _default_diagnostic(self.config, step=None)
         self._last_diagnostic.update({
@@ -628,7 +1526,15 @@ class OpenVocabFallback:
             "ovf_scene_id": self._scene_id,
             "ovf_rollout_idx": self._rollout_idx,
             "ovf_queries": list(self._queries),
+            "ovf_query_details": [dict(item) for item in self._query_details],
             "ovf_rejected_queries": [dict(item) for item in self._rejected],
+            "ovf_negated_queries": [dict(item) for item in self._negated],
+            "ovf_unverified_text_constraints": [
+                dict(item) for item in self._text_constraints
+            ],
+            "ovf_query_ambiguities": [
+                dict(item) for item in self._ambiguities
+            ],
             "ovf_query_source": self._query_source,
         })
         if self.config.enabled and self._queries and self.detector is not None:
@@ -643,7 +1549,11 @@ class OpenVocabFallback:
     def close_episode(self) -> None:
         """Clear queries and the candidate cache so no text crosses Episodes."""
         self._queries = ()
+        self._query_details = ()
         self._rejected = ()
+        self._negated = ()
+        self._text_constraints = ()
+        self._ambiguities = ()
         self._query_source = None
         self._episode_id = None
         self._scene_id = None
@@ -661,7 +1571,15 @@ class OpenVocabFallback:
             "ovf_scene_id": self._scene_id,
             "ovf_rollout_idx": self._rollout_idx,
             "ovf_queries": list(self._queries),
+            "ovf_query_details": [dict(item) for item in self._query_details],
             "ovf_rejected_queries": [dict(item) for item in self._rejected],
+            "ovf_negated_queries": [dict(item) for item in self._negated],
+            "ovf_unverified_text_constraints": [
+                dict(item) for item in self._text_constraints
+            ],
+            "ovf_query_ambiguities": [
+                dict(item) for item in self._ambiguities
+            ],
             "ovf_query_source": self._query_source,
             "ovf_skip_reason": "not_evaluated" if self.config.enabled else None,
         })

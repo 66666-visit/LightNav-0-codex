@@ -329,6 +329,414 @@ def test_unparseable_instruction_keeps_a_diagnostic() -> None:
     assert query_set.source == "no_landmark_fallback"
 
 
+#: Full four-Episode diagnostic instructions.  They are test inputs only; the
+#: algorithm never sees an Episode ID, scene ID or these fixed strings.
+_DIAGNOSTIC_625 = (
+    "Wall through the room to the next set of doors. You will see a gray plaque "
+    'saying "SALA XVI" on the floor to your left. If you don\'t, you went the '
+    "wrong way. Turn around and go the correct way."
+)
+_DIAGNOSTIC_1697 = (
+    "Walk through the room without the red carpet and through the next door into "
+    "the room where there is a red carpet path again. Turn right on the patha nd "
+    "continue on the path and stop in the next doorway, next to a rectangular "
+    "table covered in red cloth."
+)
+_DIAGNOSTIC_573 = (
+    "Walk past the refrigerator and out of the kitchen.  Enter the second bedroom "
+    "on the right.  Stop near the foot of the bed with a gray comforter."
+)
+_DIAGNOSTIC_1250 = (
+    "Exit the dining room through the double doors on the far right. Stop outside "
+    "the doors and wait."
+)
+
+
+def test_negation_does_not_cross_landmarks() -> None:
+    hallway = extract_open_vocab_queries("No red carpet in the hallway.")
+    assert "hallway" in hallway.queries
+    assert "red carpet" not in hallway.queries
+    assert "red carpet" in [item["query"] for item in hallway.negated]
+    assert all(item["query"] != "hallway" for item in hallway.negated)
+
+    door = extract_open_vocab_queries(
+        "Walk past the door without a handle to the red carpet."
+    )
+    assert "red carpet" in door.queries
+    assert [item["query"] for item in door.negated] == ["handle"]
+
+    two_rooms = extract_open_vocab_queries(
+        "Walk through the room without the red carpet into the room with the "
+        "red carpet."
+    )
+    assert two_rooms.queries.count("red carpet") == 1
+    positive = next(
+        item for item in two_rooms.accepted if item["query"] == "red carpet"
+    )
+    assert positive["span"][0] > two_rooms.negated[0]["span"][0]
+
+
+def test_coordinated_negation_is_kept_and_recorded_as_ambiguous() -> None:
+    query_set = extract_open_vocab_queries(
+        "Walk through the room without the red carpet and the blue rug."
+    )
+    assert "blue rug" in query_set.queries
+    assert "blue rug" not in [item["query"] for item in query_set.negated]
+    assert any(
+        item["query"] == "blue rug"
+        and item["reason"] == "negation_scope_ambiguous"
+        for item in query_set.ambiguities
+    )
+
+
+def test_function_words_do_not_delete_content_nouns_or_modifiers() -> None:
+    trash_can = extract_open_vocab_queries("go to the trash can")
+    assert "trash can" in trash_can.queries
+    garbage_can = extract_open_vocab_queries("the garbage can by the door")
+    assert {"garbage can", "door"} <= set(garbage_can.queries)
+    only_door = extract_open_vocab_queries("Walk to the only door.")
+    assert only_door.queries == ("door",)
+    very_large = extract_open_vocab_queries("Walk to the very large table.")
+    assert {"large table", "table"} <= set(very_large.queries)
+    sofa = extract_open_vocab_queries(
+        "Go to the room where the sofa is and stop near the lamp."
+    )
+    assert {"sofa", "lamp"} <= set(sofa.queries)
+    bathroom = extract_open_vocab_queries(
+        "the bathroom is at the end of the corridor"
+    )
+    assert {"bathroom", "corridor"} <= set(bathroom.queries)
+
+
+def test_text_recovery_is_attributed_to_its_own_target() -> None:
+    sign = extract_open_vocab_queries(
+        "Walk to the sign on the wall saying EXIT."
+    )
+    assert "sign on the wall" in sign.queries
+    assert len(sign.text_constraints) == 1
+    assert sign.text_constraints[0]["physical_query"] == "sign on the wall"
+    assert sign.text_constraints[0]["text"] == "EXIT"
+
+    wall = extract_open_vocab_queries("Walk to the wall marked with paint.")
+    assert "wall" in wall.queries
+    assert wall.text_constraints == ()
+    assert any(
+        item["reason"] == "physical_attribute_prefix"
+        and item["recovered_query"] == "wall"
+        for item in wall.rejected
+    )
+
+    now = extract_open_vocab_queries("Find the sign reading EXIT now.")
+    assert "sign" in now.queries
+    assert "now" not in now.queries
+    assert now.text_constraints[0]["text"] == "EXIT"
+
+
+def test_bare_final_target_orders_before_combined_attribute() -> None:
+    query_set = extract_open_vocab_queries(_DIAGNOSTIC_573)
+    assert query_set.queries[:2] == ("bed", "bed with a gray comforter")
+    painting = extract_open_vocab_queries(
+        "Walk toward the painting on the wall."
+    )
+    assert painting.queries[:2] == ("painting", "painting on the wall")
+
+
+def test_area_architecture_and_plural_only_heads_are_preserved() -> None:
+    area = extract_open_vocab_queries(
+        "Walk to the dining area next to the kitchen."
+    )
+    assert {"dining area", "kitchen"} <= set(area.queries)
+    assert not any(
+        item["query"] == "dining area" and item["reason"] == "non_entity_noun"
+        for item in area.rejected
+    )
+    shorts = extract_open_vocab_queries("Walk to the shorts.")
+    assert shorts.queries == ("shorts",)
+    pants = extract_open_vocab_queries("Walk to the pants.")
+    assert pants.queries == ("pants",)
+
+
+def test_max_queries_is_clamped_to_the_eight_query_cap() -> None:
+    instruction = (
+        "Walk past the red carpet, turn left at the wooden table, continue "
+        "through the hallway, enter the kitchen, and stop near the gray "
+        "comforter on the bed."
+    )
+    query_set = extract_open_vocab_queries(instruction, max_queries=12)
+    assert len(query_set.queries) <= 8
+
+
+def test_625_text_plaque_recovers_the_physical_entity_and_keeps_text_unverified() -> None:
+    query_set = extract_open_vocab_queries(_DIAGNOSTIC_625)
+    assert "gray plaque" in query_set.queries
+    # "Wall" is a legal architectural noun and a possible instruction typo; the
+    # extractor neither deletes it nor invents the "Walk" correction.
+    assert "Wall" in query_set.queries
+    assert "Walk" not in query_set.queries
+    assert len(query_set.queries) <= 8
+    for forbidden in ("SALA", "will see", "wrong way", "correct way", "don't"):
+        assert all(forbidden.casefold() not in query.casefold()
+                   for query in query_set.queries)
+    constraint = next(
+        item for item in query_set.text_constraints
+        if item["text"] == "SALA XVI"
+    )
+    assert constraint["verified"] is False
+    assert constraint["ocr"] is False
+    assert constraint["physical_query"] == "gray plaque"
+    recovered = next(
+        item for item in query_set.rejected
+        if item["query"].startswith("gray plaque saying")
+    )
+    assert recovered["recovered_query"] == "gray plaque"
+    assert recovered["reason"] == "textual_content_not_physical_object"
+
+
+def test_1697_negation_is_occurrence_local_and_attributes_keep_budget() -> None:
+    query_set = extract_open_vocab_queries(_DIAGNOSTIC_1697)
+    required = {"rectangular table", "red cloth", "red carpet", "door"}
+    assert required <= set(query_set.queries)
+    assert query_set.queries.count("red carpet") == 1
+    assert len(query_set.queries) <= 8
+    negated = [item for item in query_set.negated if item["query"] == "red carpet"]
+    assert len(negated) == 1
+    assert negated[0]["cue"] == "without"
+    accepted = next(
+        item for item in query_set.accepted
+        if item["query"] == "red carpet"
+    )
+    # The accepted occurrence is the later positive one, not the first span.
+    assert accepted["span"][0] > negated[0]["span"][0]
+    for forbidden in ("room where", "is", "patha nd", "path", "room without"):
+        assert forbidden not in query_set.queries
+    assert any(
+        item["query"] == "patha nd" and item["reason"] == "fragment"
+        for item in query_set.rejected
+    )
+
+
+def test_573_target_and_attribute_keep_budget_and_add_one_head_fallback() -> None:
+    query_set = extract_open_vocab_queries(_DIAGNOSTIC_573)
+    assert {"bed", "gray comforter", "comforter"} <= set(query_set.queries)
+    assert len(query_set.queries) <= 8
+    priorities = {
+        item["query"]: item["priority"] for item in query_set.accepted
+    }
+    assert priorities["bed"] == 1
+    assert priorities["gray comforter"] == 2
+    assert priorities["comforter"] == 5
+    comforter_fallbacks = [
+        item for item in query_set.accepted
+        if item["priority"] == 5 and item["query"] == "comforter"
+    ]
+    assert len(comforter_fallbacks) == 1
+
+
+def test_1250_keeps_door_landmarks_and_adds_one_singular_door() -> None:
+    query_set = extract_open_vocab_queries(_DIAGNOSTIC_1250)
+    assert {"double doors", "doors", "door"} <= set(query_set.queries)
+    assert len(query_set.queries) <= 8
+    assert "far" not in query_set.queries
+    assert all("far" not in item["query"] for item in query_set.accepted)
+    door_fallbacks = [
+        item for item in query_set.accepted
+        if item["query"] == "door" and item["priority"] == 5
+    ]
+    assert len(door_fallbacks) == 1
+
+
+@pytest.mark.parametrize(
+    "instruction, required, forbidden",
+    [
+        ("Walk down the hallway.", ("hallway",), ()),
+        (
+            "Walk toward the painting on the wall.",
+            ("painting", "wall"),
+            (),
+        ),
+        ("Enter the bedroom.", ("bedroom",), ()),
+        ("Find the kitchen counter.", ("kitchen counter", "counter"), ()),
+        ("Find the sign saying EXIT and stop.", ("sign",), ("EXIT",)),
+        ("Find the sign saying EXIT and stop.", (), ("EXIT",)),
+        (
+            "Walk along the hallway, past the wall and the ceiling, onto the "
+            "floor, into the corridor.",
+            ("hallway", "wall", "ceiling", "floor", "corridor"),
+            (),
+        ),
+        ("Walk to the dining room.", ("dining room",), ("room",)),
+        ("Enter the bathroom.", ("bathroom",), ()),
+        ("Walk to the reading room.", ("reading room",), ()),
+        ("Walk to the notice board.", ("notice board", "board"), ()),
+        ("Walk to the marked door.", ("marked door", "door"), ()),
+        ("Walk to the entry way.", ("entry way",), ()),
+        ("Walk down the hall way.", ("hall way",), ()),
+        ("Walk to the stair way.", ("stair way",), ()),
+        ("Walk to the TV.", ("TV",), ()),
+    ],
+)
+def test_unseen_generic_instructions_keep_legal_landmarks(
+    instruction: str, required: tuple[str, ...], forbidden: tuple[str, ...],
+) -> None:
+    query_set = extract_open_vocab_queries(instruction)
+    assert set(required) <= set(query_set.queries)
+    assert len(query_set.queries) <= 8
+    for phrase in forbidden:
+        assert phrase not in query_set.queries
+
+
+def test_sign_text_is_recovered_but_never_injected_as_a_detector_class() -> None:
+    query_set = extract_open_vocab_queries(
+        "Find the sign saying EXIT and stop."
+    )
+    assert query_set.queries == ("sign",)
+    assert query_set.text_constraints
+    constraint = query_set.text_constraints[0]
+    assert constraint["text"] == "EXIT"
+    assert constraint["verified"] is False
+    assert constraint["ocr"] is False
+    assert not any("EXIT" in query for query in query_set.queries)
+    apostrophe = extract_open_vocab_queries(
+        'Go to the sign saying "DON\'T ENTER".'
+    )
+    assert apostrophe.queries == ("sign",)
+    assert apostrophe.text_constraints[0]["text"] == "DON'T ENTER"
+
+
+def test_uppercase_or_digit_text_is_not_truncated_without_a_text_marker() -> None:
+    without_marker = extract_open_vocab_queries("Walk to the SALA XVI sign.")
+    assert without_marker.queries == ()
+    assert any(
+        item["reason"] == "textual_content_not_physical_object"
+        for item in without_marker.rejected
+    )
+    numeric = extract_open_vocab_queries("Find the red 5 door.")
+    assert numeric.queries == ()
+    assert any(
+        item["reason"] == "textual_content_not_physical_object"
+        for item in numeric.rejected
+    )
+
+
+def test_local_negation_does_not_delete_a_later_positive_landmark() -> None:
+    instruction = (
+        "Walk through the room without the red carpet, then find the red carpet "
+        "in the next room."
+    )
+    query_set = extract_open_vocab_queries(instruction)
+    assert query_set.queries.count("red carpet") == 1
+    assert [item["query"] for item in query_set.negated] == ["red carpet"]
+    accepted = next(
+        item for item in query_set.accepted
+        if item["query"] == "red carpet"
+    )
+    assert accepted["span"][0] == instruction.rindex("red carpet")
+
+
+def test_ambiguous_negation_keeps_the_candidate_and_records_the_diagnostic() -> None:
+    query_set = extract_open_vocab_queries(
+        "Do not enter the room with the red carpet."
+    )
+    assert "red carpet" in query_set.queries
+    assert query_set.negated == ()
+    assert query_set.ambiguities
+    assert query_set.ambiguities[0]["query"] == "red carpet"
+    assert query_set.ambiguities[0]["cue"] == "not"
+    assert query_set.ambiguities[0]["reason"] == "negation_scope_ambiguous"
+
+
+def test_head_fallback_is_bounded_and_never_outranks_a_primary_landmark() -> None:
+    doors = extract_open_vocab_queries("Walk to the double doors.")
+    assert doors.queries == ("double doors", "door")
+    assert len([
+        item for item in doors.accepted if item["priority"] == 5
+    ]) == 1
+    glass = extract_open_vocab_queries("Walk to the glass.")
+    assert glass.queries == ("glass",)  # never "glas"
+    for phrase in ("knives", "buses", "clothes"):
+        query_set = extract_open_vocab_queries(f"Walk to the {phrase}.")
+        assert query_set.queries == (phrase,)
+        assert all("knive" != item["query"] for item in query_set.accepted)
+    assert all(
+        item["derivation"] in {"head_noun", "head_noun_singular", "singular"}
+        for item in doors.accepted
+        if item["priority"] == 5
+    )
+
+
+def test_target_preserving_budget_rejects_fallbacks_before_primary_landmarks() -> None:
+    instruction = (
+        "Walk past the red carpet, turn left at the wooden table, continue "
+        "through the hallway, enter the kitchen, and stop near the gray "
+        "comforter on the bed."
+    )
+    query_set = extract_open_vocab_queries(instruction, max_queries=4)
+    assert query_set.queries == (
+        "kitchen", "gray comforter", "bed", "red carpet",
+    )
+    assert all(item["priority"] <= 4 for item in query_set.accepted)
+    assert all(
+        item["reason"] != "query_limit" or item["priority"] == 5
+        for item in query_set.rejected
+        if item["query"] in {"comforter", "carpet", "table"}
+    )
+
+
+def test_duplicate_drops_keep_the_higher_priority_occurrence() -> None:
+    query_set = extract_open_vocab_queries(_DIAGNOSTIC_573)
+    dropped = [
+        item for item in query_set.rejected
+        if item["query"] == "gray comforter"
+        and item["reason"] == "duplicate_query"
+    ]
+    assert dropped
+    assert all(item["kept_priority"] == 2 for item in dropped)
+    accepted = next(
+        item for item in query_set.accepted
+        if item["query"] == "gray comforter"
+    )
+    assert accepted["priority"] == 2
+
+
+def test_tpqs_diagnostics_reach_the_runtime_and_flat_prompt_rows(tmp_path: Path) -> None:
+    policy, _, engine, _ = _make_policy(
+        tmp_path, _DIAGNOSTIC_625,
+        detections=[OpenVocabDetection(
+            "gray plaque", "gray plaque", 0.9, (1, 1, 7, 7),
+        )],
+    )
+    policy.act(_obs(), {})
+    assert engine.generate_calls == 1
+    ovf = _ovf(policy)
+    assert "gray plaque" in ovf["ovf_queries"]
+    assert ovf["ovf_query_details"]
+    assert ovf["ovf_unverified_text_constraints"][0]["text"] == "SALA XVI"
+    row = prompt_diagnostic_row(
+        policy.last_memory_diagnostic, episode_id="ep", habitat_episode_id="625",
+        scene_id="scene",
+    )
+    assert row["ovf_query_details"][0]["query"] == ovf["ovf_queries"][0]
+    assert row["ovf_unverified_text_constraints"][0]["text"] == "SALA XVI"
+
+
+def test_negation_diagnostics_reach_runtime_for_the_positive_occurrence(
+    tmp_path: Path,
+) -> None:
+    policy, _, _, _ = _make_policy(
+        tmp_path, _DIAGNOSTIC_1697,
+        detections=[OpenVocabDetection(
+            "red carpet", "red carpet", 0.8, (2, 2, 6, 6),
+        )],
+    )
+    policy.act(_obs(), {})
+    ovf = _ovf(policy)
+    assert "red carpet" in ovf["ovf_queries"]
+    assert ovf["ovf_negated_queries"]
+    assert ovf["ovf_negated_queries"][0]["query"] == "red carpet"
+    assert ovf["ovf_negated_queries"][0]["cue"] == "without"
+    assert ovf["ovf_actual_injection"] is True
+
+
 # ---------------------------------------------------------------------------
 # Configuration and dependency isolation
 # ---------------------------------------------------------------------------
@@ -585,7 +993,7 @@ def test_query_encoding_happens_once_per_episode(tmp_path: Path) -> None:
     policy.act(_obs(), {})
     policy.act(_obs(), {})
     policy.act(_obs(), {})
-    assert detector.set_calls == [("red carpet",)]
+    assert detector.set_calls == [("red carpet", "carpet")]
     assert len(detector.detect_calls) == 3
 
 
@@ -601,12 +1009,12 @@ def test_episode_reset_replaces_queries_and_clears_the_candidate(tmp_path: Path)
         {"instruction": {"text": "go through the double doors"}},
         memory_episode_id="episode-2", memory_scene_id="scene-test",
     )
-    assert detector.set_calls[-1] == ("double doors",)
+    assert detector.set_calls[-1] == ("double doors", "door")
     assert "red carpet" not in detector.set_calls[-1]
     policy.act(_obs(), {})
     ovf = _ovf(policy)
     assert ovf["ovf_episode_id"] == "episode-2"
-    assert ovf["ovf_queries"] == ["double doors"]
+    assert ovf["ovf_queries"] == ["double doors", "door"]
     assert ovf["ovf_evidence_id"] != first_evidence
     assert manager.working.state.episode_id == "episode-2"
 
@@ -629,6 +1037,24 @@ def test_empty_detection_restores_the_original_c_prompt(tmp_path: Path) -> None:
     assert engine.samples[-1]["conversations"][0]["value"] == _base_prompt(
         "find the red carpet"
     )
+
+
+def test_detection_selection_stays_confidence_first_not_query_priority(
+    tmp_path: Path,
+) -> None:
+    policy, _, _, _ = _make_policy(
+        tmp_path, "Walk to the red carpet and the double doors.",
+        detections=[
+            OpenVocabDetection("double doors", "double doors", 0.55, (1, 1, 7, 7)),
+            OpenVocabDetection("red carpet", "red carpet", 0.80, (1, 1, 7, 7)),
+            OpenVocabDetection("door", "door", 0.95, (1, 1, 7, 7)),
+        ],
+    )
+    policy.act(_obs(), {})
+    ovf = _ovf(policy)
+    assert ovf["ovf_selected_query"] == "door"
+    assert ovf["ovf_selected_confidence"] == pytest.approx(0.95)
+    assert "low_confidence" not in str(ovf)
 
 
 def test_invalid_bbox_low_confidence_and_wrong_label_are_rejected(
@@ -680,7 +1106,7 @@ def test_ovf_never_claims_ocr(tmp_path: Path) -> None:
     assert ovf["ovf_selected_query"] == "gray plaque"
     assert "SALA" not in ovf["ovf_candidate_text"]
     assert "read" not in ovf["ovf_candidate_text"].casefold()
-    assert ovf["ovf_queries"] == ["gray plaque"]
+    assert ovf["ovf_queries"] == ["gray plaque", "plaque"]
 
 
 def test_ovf_does_not_write_l3_or_mint_an_l1_evidence_id(tmp_path: Path) -> None:
@@ -815,6 +1241,10 @@ def test_ovf_protocol_and_diagnostic_fields_are_explicit(tmp_path: Path) -> None
     assert "ovf_candidate_formed" in row
     assert "ovf_c_group_context_present" in row
     assert "ovf_l3_skipped_reason" in row
+    assert "ovf_query_details" in row
+    assert "ovf_negated_queries" in row
+    assert "ovf_unverified_text_constraints" in row
+    assert "ovf_query_ambiguities" in row
     assert row["ovf_enabled"] is True
     assert row["ovf_triggered"] is True
     assert row["ovf_actual_injection"] is True
@@ -869,7 +1299,11 @@ def test_probe_script_data_flow_with_a_mock_detector(tmp_path: Path) -> None:
         json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()
     ]
     assert len(rows) == 2
-    assert rows[0]["queries"] == ["red carpet"]
+    assert rows[0]["queries"] == ["red carpet", "carpet"]
+    assert rows[0]["accepted_queries"][0]["query"] == "red carpet"
+    assert rows[0]["negated_queries"] == []
+    assert rows[0]["unverified_text_constraints"] == []
+    assert rows[0]["ambiguous_queries"] == []
     assert rows[0]["detections"][0]["label"] == "red carpet"
     assert rows[0]["detections"][0]["confidence"] == pytest.approx(0.77)
     assert rows[0]["detections"][0]["ocr_text"] is None

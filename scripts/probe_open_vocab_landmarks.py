@@ -189,7 +189,15 @@ def main(argv: list[str] | None = None) -> int:
                 "height": height,
                 "instruction": instruction,
                 "queries": list(query_set.queries),
+                "accepted_queries": [dict(item) for item in query_set.accepted],
                 "rejected_queries": [dict(item) for item in query_set.rejected],
+                "negated_queries": [dict(item) for item in query_set.negated],
+                "unverified_text_constraints": [
+                    dict(item) for item in query_set.text_constraints
+                ],
+                "ambiguous_queries": [
+                    dict(item) for item in query_set.ambiguities
+                ],
                 "query_source": query_set.source,
                 "detection_count": len(payload_detections),
                 "detections": payload_detections,
