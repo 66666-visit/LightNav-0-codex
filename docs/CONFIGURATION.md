@@ -845,3 +845,30 @@ Frames within one session must share one size (the first frame decides; `reset` 
 over). `keep` avoids geometric distortion but changes the token grid the model sees, which
 the released checkpoint was not trained on — validate on your robot before relying on it.
 Full native resolution (feeding the camera's own pixel count) is not supported.
+
+---
+
+## ICVP offline RGB batch (`scripts/icvp_offline.py`)
+
+ICVP is a standalone visual-perception experiment. It is not imported by
+`lightnav-serve`, `lightnav-eval-habitat`, the policy, the memory manager or the
+action decoder, and it has no server flag. It reads completed
+`step_trace.jsonl` traces, calls local Qwen3-VL-2B at most once per RGB frame per attempt,
+and writes visual-evidence JSON plus a blank manual-review CSV.
+
+| flag | meaning |
+|---|---|
+| `--model_path` | local Qwen3-VL-2B-Instruct directory; never downloaded |
+| `--trace` | trace directory or `step_trace.jsonl`; repeatable |
+| `--trace_root` | directory searched recursively for `step_trace.jsonl`; repeatable |
+| `--output_dir` | must be new unless `--resume` is used |
+| `--device` | torch device (`cuda`, `cuda:0`, `cpu`, `auto`; default `cuda`) |
+| `--dtype` | `bfloat16` (default), `float16` or `float32` |
+| `--max_new_tokens` | token cap for the single generate call (default 1024) |
+| `--resume` | skip completed frames and retry failed ones |
+| `--progress_every` | print progress every N attempted frames (0 disables) |
+
+The batch always passes `local_files_only=True`; `HF_HUB_OFFLINE=1` and
+`TRANSFORMERS_OFFLINE=1` are recommended for AutoDL. Full commands, output
+schemas, manual-review columns and unresolved design notes are in
+[docs/ICVP.md](ICVP.md).
