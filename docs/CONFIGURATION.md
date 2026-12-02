@@ -133,6 +133,22 @@ explicit ConceptGraphs-Lite L3 modes separately consume the server's
 `--episodes 1`, an explicit output directory, and a fresh trace/results path;
 it cannot be combined with `--resume`.
 
+For a read-only per-step probe that also works in multi-Episode runs, pass
+`--step_diagnostics [--step_diagnostics_episode_id 316] [--step_diagnostics_max_step 12]`.
+It appends one row per matching Step to `<output_dir>/step_diagnostics.jsonl`
+(or `--step_diagnostics_path`). Each row records the current RGB SHA256,
+position/rotation, `history_frame_ids`, the full history video tensor
+SHA256/shape/dtype, every sample video segment, the Processor's
+`pixel_values_videos` digest, ViT cache hits/misses/size, the exact vLLM visual
+embedding digest (shape/dtype) and final prompt token SHA256, plus the raw model
+output, decoded waypoints and velocity action. Values are read from the tensors
+already produced by the normal inference path; the probe never runs an extra
+Processor, ViT, Grounder or model call. A probe failure is appended to the row's
+`diagnostic_errors` list (or written as a minimal `diagnostic_only` row when the
+step row could not be created) and never interrupts navigation. It is off by
+default, does not print per-Step logs, and is independent of `--trace_steps`
+and the `--episodes 1` restriction.
+
 For formal R2R validation, use [MEMORY_ABLATION.md](MEMORY_ABLATION.md).
 `scripts/run_memory_ablation.sh` requires `MODEL_PATH`, `YOLO_MODEL_PATH`, and
 `DINO_MODEL_PATH` for the four-arm or topology A/B experiment. `--output-root DIR`

@@ -260,6 +260,12 @@ class HabitatEvalConfig:
     waypoint_dt_s: float = 0.1  # seconds per waypoint row assumed by the HUD readout only
     record_dir: str = ""
     trace_steps: bool = False  # single-episode RGB and exact model-input text audit
+    # Opt-in read-only step diagnostics.  Independent of trace_steps and of the
+    # number of Episodes; default off keeps the original path unchanged.
+    step_diagnostics: bool = False
+    step_diagnostics_episode_ids: tuple[str, ...] = ()
+    step_diagnostics_max_step: int = 12
+    step_diagnostics_path: str | None = None
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     seed: int | None = None
     strict_full_eval: bool = False
@@ -288,6 +294,8 @@ class HabitatEvalConfig:
             raise ValueError("trace_steps requires an explicit independent output_dir")
         if self.trace_steps and self.resume:
             raise ValueError("trace_steps cannot resume an existing output")
+        if type(self.step_diagnostics_max_step) is not int or self.step_diagnostics_max_step < 0:
+            raise ValueError("step_diagnostics_max_step must be a nonnegative integer")
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +577,22 @@ def build_velocity_policy(
             prompt_mode=cfg.memory.prompt_mode,
             adaptive_l3_query_config=cfg.memory.adaptive_l3_query,
         )
+    step_diagnostics = None
+    if cfg.step_diagnostics:
+        from lightnav.inference.step_diagnostics import (
+            StepDiagnostics,
+            StepDiagnosticsConfig,
+        )
+
+        step_diagnostics = StepDiagnostics(StepDiagnosticsConfig(
+            enabled=True,
+            episode_ids=tuple(cfg.step_diagnostics_episode_ids),
+            max_step=cfg.step_diagnostics_max_step,
+            output_path=(
+                cfg.step_diagnostics_path
+                or os.path.join(cfg.output_dir, "step_diagnostics.jsonl")
+            ),
+        ))
     return TrajVocabVLNCEPolicy(
         engine,
         centroids,
@@ -581,6 +605,7 @@ def build_velocity_policy(
         memory_manager=memory_manager,
         memory_verbose=cfg.verbose,
         memory_prompt_mode=cfg.memory.prompt_mode,
+        step_diagnostics=step_diagnostics,
     )
 
 
@@ -1304,6 +1329,13 @@ def run_habitat_eval(
     print(f"  Output:   {output_dir}")
     if cfg.trace_steps:
         print(f"  Step trace: {trace_jsonl} (+ {trace_rgb_dir})")
+    if cfg.step_diagnostics:
+        print(
+            "  Step diagnostics: "
+            f"{cfg.step_diagnostics_path or os.path.join(output_dir, 'step_diagnostics.jsonl')}"
+            f" (episodes={list(cfg.step_diagnostics_episode_ids) or ['all']}, "
+            f"steps 0-{cfg.step_diagnostics_max_step})"
+        )
     lang_filter = set(cfg.languages) if cfg.languages else None
     if lang_filter:
         print(f"  Language filter: {sorted(lang_filter)}")
@@ -1396,6 +1428,8 @@ def run_habitat_eval(
                 )
             else:
                 policy.reset(obs)
+            if cfg.step_diagnostics and hasattr(policy, "set_diagnostic_episode"):
+                policy.set_diagnostic_episode(habitat_ep_id, habitat_scene_id)
             if viz is not None:
                 viz.begin_episode(episode_id)
 

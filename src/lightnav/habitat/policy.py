@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from lightnav.inference.samples import build_vln_traj_sample
+from lightnav.inference.step_diagnostics import StepDiagnostics
 from lightnav.tracking import TrackingAgent
 from lightnav.velocity import first_waypoint_to_velocity_cmd
 from lightnav.vln_utils import parse_rvq_action_tokens, parse_traj_token
@@ -112,6 +113,7 @@ class TrajVocabVLNCEPolicy:
         memory_manager: MemoryManager | None = None,
         memory_verbose: bool = False,
         memory_prompt_mode: str = "legacy",
+        step_diagnostics: StepDiagnostics | None = None,
     ) -> None:
         if (centroids is None) == (rvq_bundle is None):
             raise ValueError("pass exactly one of `centroids` (flat) or `rvq_bundle` (rvq).")
@@ -214,6 +216,12 @@ class TrajVocabVLNCEPolicy:
         self.last_prompt_text: str | None = None
         self.last_memory_text: str = ""
 
+        self._step_diagnostics = step_diagnostics
+        self._diagnostic_episode_id: str | None = None
+        self._diagnostic_scene_id: str | None = None
+        self._diagnostic_step = 0
+        self._active_step_probe = None
+
         self._last_cluster_id: int | None = None
         self._last_rvq_codes: list[int] | None = None
         self._last_waypoints: np.ndarray | None = None
@@ -286,6 +294,120 @@ class TrajVocabVLNCEPolicy:
             self._memory_episode_open = False
             self._last_executed_action = None
             self._last_prediction = None
+
+    def set_diagnostic_episode(
+        self, habitat_episode_id: str | None, scene_id: str | None = None,
+    ) -> None:
+        """Bind the next Episode's Habitat identity for opt-in step diagnostics."""
+        if self._step_diagnostics is None:
+            return
+        self._diagnostic_episode_id = (
+            None if habitat_episode_id is None else str(habitat_episode_id)
+        )
+        self._diagnostic_scene_id = None if scene_id is None else str(scene_id)
+        self._diagnostic_step = 0
+
+    def _record_diagnostic_error(
+        self, stage: str, error: BaseException | str, *,
+        episode_id: str | None = None, scene_id: str | None = None,
+        step: int | None = None,
+    ) -> None:
+        """Fallback minimal JSONL row when no per-step probe row can be written."""
+        recorder = self._step_diagnostics
+        if recorder is None:
+            return
+        try:
+            recorder.record_error(
+                episode_id=episode_id if episode_id is not None else self._diagnostic_episode_id,
+                scene_id=scene_id if scene_id is not None else self._diagnostic_scene_id,
+                step=max(0, step if step is not None else self._diagnostic_step - 1),
+                stage=stage,
+                error=error,
+            )
+        except Exception as write_exc:  # noqa: BLE001 - diagnostics must never break act
+            logger.warning(
+                "step diagnostics could not record %s error: %s", stage, write_exc,
+            )
+
+    def _begin_step_probe(
+        self, obs: dict[str, Any], info: dict[str, Any] | None,
+    ):
+        """Start one probe; returns None when diagnostics are off or filtered."""
+        if self._step_diagnostics is None:
+            return None
+        step = self._diagnostic_step
+        self._diagnostic_step += 1
+        try:
+            probe = self._step_diagnostics.begin(
+                episode_id=self._diagnostic_episode_id,
+                scene_id=self._diagnostic_scene_id,
+                step=step,
+                rgb=obs.get("rgb"),
+                info=info,
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never break act()
+            probe = None
+            self._record_diagnostic_error(
+                "begin", exc,
+                episode_id=self._diagnostic_episode_id,
+                scene_id=self._diagnostic_scene_id,
+                step=step,
+            )
+        self._active_step_probe = probe
+        if hasattr(self.engine, "_step_probe"):
+            self.engine._step_probe = probe
+        return probe
+
+    def _record_step_history(self) -> None:
+        """Record the exact frame buffer the sample builder will consume."""
+        probe = self._active_step_probe
+        if probe is None:
+            return
+        try:
+            probe.record_history(
+                self.agent._get_video_tensor(),
+                list(self.agent._history_frame_ids),
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never break act()
+            try:
+                probe.record_error("record_history", exc)
+            except Exception:  # noqa: BLE001
+                self._record_diagnostic_error("record_history", exc)
+            return
+
+    def _finish_step_probe(
+        self, probe, *, raw_text: str | None, action: Any, error: str | None,
+    ) -> None:
+        self._active_step_probe = None
+        if hasattr(self.engine, "_step_probe"):
+            self.engine._step_probe = None
+        if probe is None:
+            return
+        decoded = None
+        if error is None:
+            try:
+                decoded = self.get_info()
+            except Exception as exc:  # noqa: BLE001
+                decoded = None
+                try:
+                    probe.record_error("get_info", exc)
+                except Exception:  # noqa: BLE001
+                    self._record_diagnostic_error("get_info", exc)
+        try:
+            probe.finish(
+                raw_text=raw_text, action=action, error=error, decoded=decoded,
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never break act()
+            try:
+                probe.record_error("finish", exc)
+                probe.diagnostics.write(probe.row)
+            except Exception as write_exc:  # noqa: BLE001
+                self._record_diagnostic_error(
+                    "finish", write_exc,
+                    episode_id=probe.row.get("episode_id"),
+                    scene_id=probe.row.get("scene_id"),
+                    step=probe.row.get("step"),
+                )
 
     def observe(self, obs: dict[str, Any], info: dict[str, Any] | None = None) -> None:
         """Push the RGB frame into the history buffer without running inference."""
@@ -1333,6 +1455,26 @@ class TrajVocabVLNCEPolicy:
         return text, sample, diagnostic
 
     def act(self, obs: dict[str, Any], info: dict[str, Any] | None = None) -> dict:
+        """Diagnostic wrapper around the unchanged inference body."""
+        probe = self._begin_step_probe(obs, info)
+        action = None
+        error = None
+        try:
+            action = self._act_impl(obs, info)
+            return action
+        except BaseException as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            if probe is not None:
+                self._finish_step_probe(
+                    probe,
+                    raw_text=self._last_raw_text if error is None else "",
+                    action=action,
+                    error=error,
+                )
+
+    def _act_impl(self, obs: dict[str, Any], info: dict[str, Any] | None = None) -> dict:
         """Run one inference step and return a Habitat ``velocity_control`` action dict."""
         self.last_memory_diagnostic = None
         self.last_model_inference_ms = None
@@ -1341,6 +1483,7 @@ class TrajVocabVLNCEPolicy:
         self.last_memory_text = ""
         diagnostic: dict[str, Any] | None = None
         self.agent.observe(obs["rgb"])
+        self._record_step_history()
         prompt_mode_enabled = bool(
             self._memory_episode_open and self.memory_manager is not None
             and getattr(getattr(self.memory_manager, "plan", None), "mode", "legacy")

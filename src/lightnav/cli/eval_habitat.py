@@ -72,6 +72,25 @@ def build_parser() -> argparse.ArgumentParser:
         "requires a fresh explicit output directory.",
     )
     p.add_argument(
+        "--step_diagnostics", action="store_true",
+        help="Opt-in read-only per-step diagnostics (RGB/pose/video/Processor/ViT/"
+        "vLLM embeddings/tokens/action) in one JSONL file. Independent of "
+        "--trace_steps and valid for multi-Episode runs; default off.",
+    )
+    p.add_argument(
+        "--step_diagnostics_episode_id", action="append", default=[],
+        help="Habitat Episode ID to record (repeatable or comma-separated); "
+        "default records all Episodes.",
+    )
+    p.add_argument(
+        "--step_diagnostics_max_step", type=int, default=12,
+        help="Last zero-based Step to record (inclusive, default 12).",
+    )
+    p.add_argument(
+        "--step_diagnostics_path", default="",
+        help="JSONL output path; default <output_dir>/step_diagnostics.jsonl.",
+    )
+    p.add_argument(
         "--seed", type=int, default=_DEFAULTS.seed,
         help="Set the client inference random seed; server seed is set separately.",
     )
@@ -483,6 +502,15 @@ def config_from_args(args: argparse.Namespace) -> HabitatEvalConfig:
         force_stop_at_max_steps=not args.no_force_stop,
         output_dir=args.output_dir,
         trace_steps=args.trace_steps,
+        step_diagnostics=args.step_diagnostics,
+        step_diagnostics_episode_ids=tuple(
+            item.strip()
+            for value in args.step_diagnostics_episode_id
+            for item in value.split(",")
+            if item.strip()
+        ),
+        step_diagnostics_max_step=args.step_diagnostics_max_step,
+        step_diagnostics_path=args.step_diagnostics_path or None,
         languages=args.languages,
         traj_vocab_path=args.traj_vocab_path,
         K=args.K,

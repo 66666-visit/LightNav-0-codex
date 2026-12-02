@@ -112,6 +112,32 @@ class VLNInferenceEngine:
         self.last_prompt_chars: int | None = None
         self.last_input_diagnostic: dict[str, Any] | None = None
         self._last_vllm_prompt_diagnostics: list[dict[str, Any]] = []
+        # Optional read-only per-step probe installed by the policy.  It is None
+        # unless --step_diagnostics is enabled, so the default path is unchanged.
+        self._step_probe: Any | None = None
+
+    def _probe_call(self, method: str, *args: Any, **kwargs: Any) -> None:
+        """Invoke one read-only probe method; diagnostics never break inference."""
+        probe = self._step_probe
+        if probe is None:
+            return
+        try:
+            getattr(probe, method)(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - diagnostic path must not alter inference
+            try:
+                probe.record_error(method, exc)
+            except Exception:  # noqa: BLE001 - never let diagnostics break inference
+                try:
+                    probe.diagnostics.record_error(
+                        episode_id=probe.row.get("episode_id"),
+                        scene_id=probe.row.get("scene_id"),
+                        step=probe.row.get("step", 0),
+                        stage=method,
+                        error=exc,
+                    )
+                except Exception:  # noqa: BLE001
+                    return
+            return
 
     def _capture_v4_baseline_tokens(self, sample: dict[str, Any]) -> None:
         """Measure the exact Processor token delta for one V4 augmented sample.
@@ -403,6 +429,7 @@ class VLNInferenceEngine:
         """
         self.last_input_diagnostic = None
         self._last_vllm_prompt_diagnostics = []
+        self._probe_call("record_sample", sample)
         self.last_prompt_chars = next(
             (
                 len(message["value"])
@@ -420,6 +447,12 @@ class VLNInferenceEngine:
                 sample,
                 add_generation_prompt=True,
                 validate_video_shapes=False,
+            )
+            self._probe_call(
+                "record_processor_visual",
+                inputs.get("pixel_values_videos"),
+                inputs.get("video_grid_thw"),
+                selection="full",
             )
             return self._generate_hf(inputs, max_tok, sample=sample)
 
@@ -696,6 +729,12 @@ class VLNInferenceEngine:
         inputs = self.bundle.data_processor.process_sample(
             sample, add_generation_prompt=True, validate_video_shapes=False,
         )
+        self._probe_call(
+            "record_processor_visual",
+            inputs.get("pixel_values_videos"),
+            inputs.get("video_grid_thw"),
+            selection="full",
+        )
         process_sample_ms = (time.monotonic() - proc_t0) * 1000
         res = self._vit_forward_from_inputs(inputs)
         res.timings["data_prep_ms"] = res.timings.get("data_prep_ms", 0.0) + process_sample_ms
@@ -751,6 +790,12 @@ class VLNInferenceEngine:
         inputs = self.bundle.data_processor.process_sample(
             cached_sample, add_generation_prompt=True, validate_video_shapes=False,
         )
+        self._probe_call(
+            "record_processor_visual",
+            inputs.get("pixel_values_videos"),
+            inputs.get("video_grid_thw"),
+            selection="cache_selected_tubelets",
+        )
         process_sample_ms = (time.monotonic() - proc_t0) * 1000
 
         prep_t0 = time.monotonic()
@@ -760,6 +805,7 @@ class VLNInferenceEngine:
 
         pv = gen.get("pixel_values_videos")
         vgt = gen.get("video_grid_thw")
+        self._probe_call("record_vit_input", pv, vgt)
         if pv is None or vgt is None:
             return self.vit_forward(sample)
 
@@ -774,6 +820,9 @@ class VLNInferenceEngine:
             sample,
             grid_thw_override=vit_grid,
             vit_cache=vit_cache,
+        )
+        self._probe_call(
+            "record_vit_cache", cache_stats, len(vit_cache.cached_keys()),
         )
         torch.cuda.synchronize()
         vit_ms = (time.monotonic() - vit_t0) * 1000
@@ -824,6 +873,13 @@ class VLNInferenceEngine:
         """Batched LLM decode: one vllm.LLM.generate call for all requests."""
         from vllm import SamplingParams
 
+        if items:
+            self._probe_call(
+                "record_vllm",
+                items[0].prompt_ids,
+                items[0].video_embeds,
+                items[0].video_grid_thw,
+            )
         prompt_dicts = [
             _build_prompt_dict(it.prompt_ids, it.video_embeds, it.video_grid_thw) for it in items
         ]
