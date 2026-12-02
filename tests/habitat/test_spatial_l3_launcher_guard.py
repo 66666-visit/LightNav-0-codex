@@ -29,11 +29,25 @@ def test_spatial_marker_records_mode_and_geometry_without_replacing_local_marker
     assert marker["protocol_version"] == "conceptgraphs_lite_l3_v1_1"
     assert marker["spatial_l3"]["mode"] == "shadow"
     assert marker["spatial_l3"]["geometry"]["max_center_distance_m"] == 0.75
+    assert "instruction_decomposition" not in marker
     assert (output / "local_graph_protocol.json").read_bytes() == local_before
     with pytest.raises(FileExistsError):
         _write_spatial_l3_protocol(str(output), config)
     with pytest.raises(ValueError):
         _guard_non_v3_v4_output_dir(str(output))
+
+
+def test_spatial_marker_records_sgld_switch_when_enabled(tmp_path) -> None:
+    output = tmp_path / "sgld_run"
+    _prepare_local_graph_output_dir(str(output), LocalGraphConfig(enabled=True))
+    config = SpatialL3Config(mode="shadow", seg_model_path="/local/yolo11n-seg.pt")
+
+    _write_spatial_l3_protocol(
+        str(output), config, instruction_decomposition_enabled=True,
+    )
+
+    marker = json.loads((output / "conceptgraphs_l3_protocol.json").read_text())
+    assert marker["instruction_decomposition"] == "sgld_query_adapter_v1"
 
 
 def test_off_mode_does_not_write_spatial_marker(tmp_path) -> None:

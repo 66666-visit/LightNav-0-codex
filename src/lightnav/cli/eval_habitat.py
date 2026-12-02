@@ -211,6 +211,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--memory_place_device", default=_DEFAULTS.memory.place_device,
         help="DINOv2 inference device, e.g. cpu or cuda:0 (default: cpu).",
     )
+    p.add_argument(
+        "--instruction_decomposition_enabled", action="store_true",
+        help="Opt in to SGLD as the source of the C-arm landmark query strings. "
+             "Runs SGLD once per Episode, keeps the original landmark order and "
+             "falls back to the original C-arm queries on any failure. Requires "
+             "--spatial_l3_instance_grounder and "
+             "--spatial_l3_grounder_landmark_queries; off by default.",
+    )
     p.add_argument("--rgm_enabled", action="store_true",
                    help="Enable Reliability-Gated Memory within hierarchical memory.")
     p.add_argument("--rgm_v3_enabled", action="store_true",
@@ -558,6 +566,9 @@ def config_from_args(args: argparse.Namespace) -> HabitatEvalConfig:
                 min_evidence_confidence=(
                     args.adaptive_l3_query_min_evidence_confidence
                 ),
+            ),
+            instruction_decomposition_enabled=(
+                args.instruction_decomposition_enabled
             ),
             prompt_mode=args.memory_prompt_mode,
             prompt_measurement=args.prompt_measurement_enabled,

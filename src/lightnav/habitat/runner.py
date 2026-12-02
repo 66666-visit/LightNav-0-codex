@@ -102,6 +102,7 @@ class MemoryConfig:
     local_graph: LocalGraphConfig = field(default_factory=LocalGraphConfig)
     spatial_l3: SpatialL3Config = field(default_factory=SpatialL3Config)
     adaptive_l3_query: AdaptiveL3QueryConfig = field(default_factory=AdaptiveL3QueryConfig)
+    instruction_decomposition_enabled: bool = False
     prompt_mode: str = "legacy"
     prompt_measurement: bool = False
 
@@ -166,6 +167,19 @@ class MemoryConfig:
             )
         if not isinstance(self.adaptive_l3_query, AdaptiveL3QueryConfig):
             raise ValueError("memory.adaptive_l3_query must be AdaptiveL3QueryConfig")
+        if self.instruction_decomposition_enabled:
+            if not self.enabled:
+                raise ValueError(
+                    "instruction decomposition requires memory_enabled"
+                )
+            if not (
+                self.spatial_l3.instance_grounder_enabled
+                and self.spatial_l3.grounder_landmark_queries
+            ):
+                raise ValueError(
+                    "instruction decomposition requires the instance grounder "
+                    "and --spatial_l3_grounder_landmark_queries"
+                )
         if self.adaptive_l3_query.enabled:
             if not self.enabled:
                 raise ValueError("adaptive L3 query requires memory_enabled")
@@ -568,6 +582,9 @@ def build_velocity_policy(
             clip_encoder=clip_encoder,
             prompt_mode=cfg.memory.prompt_mode,
             adaptive_l3_query_config=cfg.memory.adaptive_l3_query,
+            instruction_decomposition_enabled=(
+                cfg.memory.instruction_decomposition_enabled
+            ),
         )
     return TrajVocabVLNCEPolicy(
         engine,
@@ -966,6 +983,13 @@ def _trace_l3_memory_fields(
         "geometry_fallback_attempted": None,
         "selection_source": None,
         "landmark_rows": [],
+        "sgld_enabled": None,
+        "sgld_parse_calls": None,
+        "original_landmark_queries": [],
+        "sgld_landmark_queries": [],
+        "sgld_landmark_attributes": [],
+        "effective_landmark_queries": [],
+        "fallback_reason": None,
     }
     if not isinstance(diagnostic, dict):
         return fields
@@ -1008,6 +1032,21 @@ def _trace_l3_memory_fields(
             "geometry_fallback_attempted"
         )
         fields["selection_source"] = l3_query.get("selection_source")
+        fields["sgld_enabled"] = l3_query.get("sgld_enabled")
+        fields["sgld_parse_calls"] = l3_query.get("sgld_parse_calls")
+        fields["original_landmark_queries"] = list(
+            l3_query.get("original_landmark_queries") or []
+        )
+        fields["sgld_landmark_queries"] = list(
+            l3_query.get("sgld_landmark_queries") or []
+        )
+        fields["sgld_landmark_attributes"] = list(
+            l3_query.get("sgld_landmark_attributes") or []
+        )
+        fields["effective_landmark_queries"] = list(
+            l3_query.get("effective_landmark_queries") or []
+        )
+        fields["fallback_reason"] = l3_query.get("fallback_reason")
         fields["landmark_rows"] = list(
             l3_query.get("ordered_landmarks")
             or l3_query.get("landmark_rows")
@@ -1118,16 +1157,24 @@ def _prepare_local_graph_output_dir(output_dir: str, config: LocalGraphConfig) -
         stream.write("\n")
 
 
-def _write_spatial_l3_protocol(output_dir: str, config: SpatialL3Config) -> None:
+def _write_spatial_l3_protocol(
+    output_dir: str,
+    config: SpatialL3Config,
+    *,
+    instruction_decomposition_enabled: bool = False,
+) -> None:
     """Identify the spatial experiment without changing the Local Graph marker."""
     if config.mode == "off":
         return
+    payload = {
+        "protocol_version": "conceptgraphs_lite_l3_v1_1",
+        "spatial_l3": asdict(config),
+    }
+    if instruction_decomposition_enabled:
+        payload["instruction_decomposition"] = "sgld_query_adapter_v1"
     marker = Path(output_dir) / "conceptgraphs_l3_protocol.json"
     with marker.open("x", encoding="utf-8") as stream:
-        json.dump({
-            "protocol_version": "conceptgraphs_lite_l3_v1_1",
-            "spatial_l3": asdict(config),
-        }, stream, indent=2)
+        json.dump(payload, stream, indent=2)
         stream.write("\n")
 
 
@@ -1191,6 +1238,9 @@ def run_habitat_eval(
         _prepare_local_graph_output_dir(output_dir, cfg.memory.local_graph)
         _write_spatial_l3_protocol(
             output_dir, effective_spatial_l3_config(cfg.memory),
+            instruction_decomposition_enabled=(
+                cfg.memory.instruction_decomposition_enabled
+            ),
         )
     else:
         _guard_non_v3_v4_output_dir(output_dir)
@@ -1456,6 +1506,15 @@ def run_habitat_eval(
                             actual_injection=actual_injection,
                         )
                         memory_manager = getattr(policy, "memory_manager", None)
+                        sgld_diagnostic: dict[str, Any] = {}
+                        if memory_manager is not None:
+                            sgld_getter = getattr(
+                                memory_manager,
+                                "instruction_decomposition_diagnostics",
+                                None,
+                            )
+                            if callable(sgld_getter):
+                                sgld_diagnostic = sgld_getter()
                         trace_row = {
                             "episode_id": episode_id,
                             "habitat_episode_id": habitat_ep_id,
@@ -1524,6 +1583,31 @@ def run_habitat_eval(
                             ],
                             "selection_source": memory_fields["selection_source"],
                             "landmark_rows": memory_fields["landmark_rows"],
+                            "sgld_enabled": sgld_diagnostic.get(
+                                "sgld_enabled", memory_fields["sgld_enabled"],
+                            ),
+                            "sgld_parse_calls": sgld_diagnostic.get(
+                                "sgld_parse_calls", memory_fields["sgld_parse_calls"],
+                            ),
+                            "original_landmark_queries": sgld_diagnostic.get(
+                                "original_landmark_queries",
+                                memory_fields["original_landmark_queries"],
+                            ),
+                            "sgld_landmark_queries": sgld_diagnostic.get(
+                                "sgld_landmark_queries",
+                                memory_fields["sgld_landmark_queries"],
+                            ),
+                            "sgld_landmark_attributes": sgld_diagnostic.get(
+                                "sgld_landmark_attributes",
+                                memory_fields["sgld_landmark_attributes"],
+                            ),
+                            "effective_landmark_queries": sgld_diagnostic.get(
+                                "effective_landmark_queries",
+                                memory_fields["effective_landmark_queries"],
+                            ),
+                            "fallback_reason": sgld_diagnostic.get(
+                                "fallback_reason", memory_fields["fallback_reason"],
+                            ),
                             "decoded_stop_decision": _trace_decoded_stop(
                                 visible_info
                             ),
@@ -1720,6 +1804,13 @@ def run_habitat_eval(
                 )
                 if episode_stats:
                     result["l3_query_stats"] = episode_stats
+            if cfg.memory.instruction_decomposition_enabled:
+                memory_manager = getattr(policy, "memory_manager", None)
+                diagnostics = getattr(
+                    memory_manager, "instruction_decomposition_diagnostics", None,
+                )
+                if callable(diagnostics):
+                    result["instruction_decomposition"] = diagnostics()
             # Only the experimental modes add the measured PathLength field; the
             # legacy result schema stays exactly as before.
             if (

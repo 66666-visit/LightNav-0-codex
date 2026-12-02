@@ -23,6 +23,8 @@ from lightnav.habitat.runner import (
     resolve_action_decoder,
     run_habitat_eval,
 )
+from lightnav.memory.local_graph_config import LocalGraphConfig
+from lightnav.memory.spatial_l3_config import SpatialL3Config
 
 # (scene_id, episode_id, language, instruction). Note the repeated episode_id "1" in a
 # second scene: HM3D episode ids are scene-local, so dedupe must key on the pair.
@@ -404,6 +406,64 @@ def test_memory_config_defaults_off_and_cli_maps_nested_settings():
         extractor_model_path="/tmp/yolo11n.pt", extractor_device="cuda:0",
         extractor_confidence=0.4, extract_every_n_steps=7,
     )
+
+
+def test_instruction_decomposition_cli_flag_is_off_by_default_and_maps():
+    from lightnav.cli.eval_habitat import build_parser, config_from_args
+
+    parser = build_parser()
+    assert parser.parse_args([
+        "--model_path", "model",
+    ]).instruction_decomposition_enabled is False
+    args = parser.parse_args([
+        "--model_path", "model", "--memory_enabled",
+        "--memory_strategy", "hierarchical",
+        "--memory_layers", "short,mid,long",
+        "--memory_extractor", "yolo11",
+        "--memory_extractor_model_path", "/tmp/yolo11n.pt",
+        "--local_graph_enabled",
+        "--output_dir", "/tmp/instruction-decomposition-cli",
+        "--memory_prompt_mode", "l1_original_only",
+        "--spatial_l3_mode", "geometry_on_demand",
+        "--spatial_l3_seg_model_path", "/tmp/yolo11n-seg.pt",
+        "--spatial_l3_rgb_sidecar",
+        "--instruction_decomposition_enabled",
+        "--spatial_l3_instance_grounder",
+        "--spatial_l3_grounder_checkpoint", "/tmp/student.pt",
+        "--spatial_l3_grounder_selection", "eligible",
+        "--spatial_l3_grounder_landmark_queries",
+    ])
+    cfg = config_from_args(args)
+    assert cfg.memory.instruction_decomposition_enabled is True
+    with pytest.raises(ValueError, match="requires the instance grounder"):
+        MemoryConfig(enabled=True, instruction_decomposition_enabled=True)
+
+
+def test_trace_l3_memory_fields_surface_sgld_diagnostics():
+    from lightnav.habitat.runner import _trace_l3_memory_fields
+
+    fields = _trace_l3_memory_fields(
+        {
+            "spatial_l3": {
+                "l3_query": {
+                    "sgld_enabled": True,
+                    "sgld_parse_calls": 1,
+                    "original_landmark_queries": ["far couch, Stop next"],
+                    "sgld_landmark_queries": ["couch"],
+                    "effective_landmark_queries": ["couch"],
+                    "fallback_reason": None,
+                },
+            },
+        },
+        memory_text="",
+        actual_injection=False,
+    )
+    assert fields["sgld_enabled"] is True
+    assert fields["sgld_parse_calls"] == 1
+    assert fields["original_landmark_queries"] == ["far couch, Stop next"]
+    assert fields["sgld_landmark_queries"] == ["couch"]
+    assert fields["effective_landmark_queries"] == ["couch"]
+    assert fields["fallback_reason"] is None
 
 
 def test_hierarchical_memory_cli_supports_all_layer_ablations():
@@ -1257,6 +1317,17 @@ def test_single_episode_trace_records_model_input_and_evaluator_state(tmp_path):
     class TracedPolicy(FakePolicy):
         last_prompt_text = "full prompt with original instruction and local context"
         last_memory_text = "local context"
+        memory_manager = SimpleNamespace(
+            v3_rollout_idx=0,
+            instruction_decomposition_diagnostics=lambda: {
+                "sgld_enabled": True,
+                "sgld_parse_calls": 1,
+                "original_landmark_queries": ["far couch, in front"],
+                "sgld_landmark_queries": ["couch"],
+                "effective_landmark_queries": ["couch"],
+                "fallback_reason": None,
+            },
+        )
         last_memory_diagnostic = {
             "actual_injection": True,
             "injected_evidence_ids": ["ev-1"],
@@ -1347,12 +1418,73 @@ def test_single_episode_trace_records_model_input_and_evaluator_state(tmp_path):
     assert rows[0]["geometry_fallback_attempted"] is True
     assert rows[0]["selection_source"] == "vil3dref_grounding"
     assert rows[0]["landmark_rows"][0]["landmark_phrase"] == "far couch"
+    assert rows[0]["sgld_enabled"] is True
+    assert rows[0]["sgld_parse_calls"] == 1
+    assert rows[0]["original_landmark_queries"] == ["far couch, in front"]
+    assert rows[0]["sgld_landmark_queries"] == ["couch"]
+    assert rows[0]["effective_landmark_queries"] == ["couch"]
+    assert rows[0]["fallback_reason"] is None
     assert rows[0]["decoded_stop_decision"] is False
     assert rows[0]["action_divergence_vs_baseline"] is None
     before = (output / "step_trace.jsonl").read_bytes()
     with pytest.raises(FileExistsError, match="step trace requires fresh"):
         run_habitat_eval(cfg)
     assert (output / "step_trace.jsonl").read_bytes() == before
+
+
+def test_episode_result_records_instruction_decomposition_when_enabled(tmp_path):
+    class SGLDPolicy(FakePolicy):
+        memory_manager = SimpleNamespace(
+            v3_rollout_idx=0,
+            instruction_decomposition_diagnostics=lambda: {
+                "sgld_enabled": True,
+                "sgld_parse_calls": 1,
+                "original_landmark_queries": ["far couch, in front"],
+                "sgld_landmark_queries": ["couch"],
+                "effective_landmark_queries": ["couch"],
+                "fallback_reason": None,
+            },
+        )
+
+        def close_episode(self, **kwargs) -> None:
+            pass
+
+    memory = MemoryConfig(
+        enabled=True,
+        strategy="hierarchical",
+        layers=("short", "mid", "long"),
+        extractor="yolo11",
+        extractor_model_path="/tmp/yolo11n.pt",
+        local_graph=LocalGraphConfig(enabled=True),
+        spatial_l3=SpatialL3Config(
+            mode="geometry_on_demand",
+            seg_model_path="/tmp/yolo11n-seg.pt",
+            rgb_sidecar_enabled=True,
+            instance_grounder_enabled=True,
+            grounder_checkpoint="/tmp/student.pt",
+            grounder_selection_mode="eligible",
+            grounder_landmark_queries=True,
+        ),
+        instruction_decomposition_enabled=True,
+    )
+    cfg = _cfg(tmp_path, episodes=1, memory=memory)
+    policy = SGLDPolicy()
+    run_habitat_eval(
+        cfg,
+        env_factory=lambda c: FakeEnv(steps_to_terminate=1),
+        policy_factory=lambda c, e, b, i: policy,
+        engine_factory=lambda c: (
+            object(),
+            SimpleNamespace(num_history_frames=4, action_method="flat", tokenizer=None),
+        ),
+    )
+
+    result = _read_jsonl(Path(cfg.output_dir) / "results.jsonl")[0]
+    assert result["instruction_decomposition"]["sgld_enabled"] is True
+    assert result["instruction_decomposition"]["sgld_parse_calls"] == 1
+    assert result["instruction_decomposition"]["effective_landmark_queries"] == [
+        "couch",
+    ]
 
 
 def test_step_trace_requires_one_episode_and_fresh_output(tmp_path):

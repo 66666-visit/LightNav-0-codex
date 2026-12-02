@@ -74,6 +74,10 @@ from lightnav.memory.schemas import (
     PlaceDecision,
 )
 from lightnav.memory.semantic_index import SemanticIndex
+from lightnav.memory.sgld_query_adapter import (
+    SGLDQueryAdaptation,
+    adapt_landmark_queries,
+)
 from lightnav.memory.spatial_graph_adapter import SpatialGraphAdapter, make_spatial_evidence
 from lightnav.memory.spatial_l3_config import SpatialL3Config
 from lightnav.memory.token_budget import (
@@ -269,6 +273,7 @@ class MemoryManager:
         adaptive_l3_query_config: AdaptiveL3QueryConfig | None = None,
         instance_grounder: object | None = None,
         instruction_landmark_provider: object | None = None,
+        instruction_decomposition_enabled: bool = False,
     ) -> None:
         if top_k < 0:
             raise ValueError("top_k must be nonnegative")
@@ -366,6 +371,13 @@ class MemoryManager:
             raise TypeError("instruction_landmark_provider must provide extract()")
         self.instruction_landmark_provider = instruction_landmark_provider
         self.instruction_landmarks: InstructionLandmarks | None = None
+        # Opt-in SGLD query source.  ``False`` keeps the original C-arm query
+        # bytes, Prompt and model-call count exactly unchanged.
+        self.instruction_decomposition_enabled = bool(
+            instruction_decomposition_enabled
+        )
+        self.instruction_decomposition_result: SGLDQueryAdaptation | None = None
+        self.last_instruction_decomposition_diagnostic: dict = {}
         if self.instance_grounder is not None and not callable(
             getattr(self.instance_grounder, "select", None)
         ):
@@ -598,6 +610,8 @@ class MemoryManager:
         # cache it.  A provider is optional; the local extractor is used when
         # none is configured, and every phrase is checked against the source.
         self.instruction_landmarks = None
+        self.instruction_decomposition_result = None
+        self.last_instruction_decomposition_diagnostic = {}
         if (
             self.spatial_l3_config.instance_grounder_enabled
             and self.spatial_l3_config.grounder_landmark_queries
@@ -616,6 +630,16 @@ class MemoryManager:
                     instruction=instruction, landmarks=(),
                     source="parser_error_fallback",
                 )
+            # SGLD only rewrites query strings on the already-parsed C-arm
+            # landmark list.  Order, role and phrase stay untouched, and every
+            # failure path returns the original list unchanged.
+            adaptation = adapt_landmark_queries(
+                instruction, self.instruction_landmarks,
+                enabled=self.instruction_decomposition_enabled,
+            )
+            self.instruction_decomposition_result = adaptation
+            self.instruction_landmarks = adaptation.landmarks
+            self.last_instruction_decomposition_diagnostic = adaptation.diagnostic
         if self.adaptive_l3_runner is not None:
             self.adaptive_l3_runner.reset_episode(
                 self.v3_scene_id, episode_id, rollout_idx,
@@ -1075,6 +1099,15 @@ class MemoryManager:
         diagnostic = self.last_l3_query_diagnostic
         if isinstance(diagnostic, dict) and diagnostic:
             diagnostic.update(self.history_admission_gate.diagnostics())
+
+    def instruction_decomposition_diagnostics(self) -> dict:
+        """Report the Episode-local SGLD query adaptation without side effects."""
+        return dict(self.last_instruction_decomposition_diagnostic)
+
+    def _attach_instruction_decomposition_diagnostic(self) -> None:
+        diagnostic = self.last_l3_query_diagnostic
+        if isinstance(diagnostic, dict) and diagnostic:
+            diagnostic.update(self.last_instruction_decomposition_diagnostic)
 
     def record_v4_frame_id(self, step: int, frame_id: int) -> None:
         """Bind one memory Step to the TrackingAgent frame actually observed."""
@@ -2979,6 +3012,7 @@ class MemoryManager:
             # Attach after the builder so even an empty/refused build reports
             # the exact admission decision and zero accepted candidates.
             self._attach_history_admission_diagnostic()
+            self._attach_instruction_decomposition_diagnostic()
             return context
         controller = self.geometry_on_demand_controller
         if controller is None or self.spatial_map is None:
@@ -3255,6 +3289,8 @@ class MemoryManager:
             if self.rgb_sidecar is not None:
                 self.rgb_sidecar.close_episode()
             self.instruction_landmarks = None
+            # Keep the last Episode's query adaptation diagnostic for the
+            # results row; ``reset_episode`` clears it before the next parse.
             if self.adaptive_l3_runner is not None:
                 self.adaptive_l3_runner.close_episode()
             self.last_adaptive_l3_diagnostic = {}

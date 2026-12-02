@@ -2,8 +2,10 @@
 
 > 状态：**未 commit / 未 push**。分支 `experiment/instruction-decomposition`，
 > 基线 HEAD `37a67bb`（tag `baseline-memory-admission-c-88-sr76.14`）。
-> 本轮只新增独立的指令解析与查询编译模块，**没有修改 C 组任何文件**。
-> 未启动 GPU、Habitat、YOLO、OCR、Qwen 视觉模型或任何外部 API。
+> 本文件记录离线解析/编译阶段；该阶段只新增独立模块，**没有修改 C 组任何文件**。
+> 运行时接入（默认关闭的 `--instruction_decomposition_enabled`）见
+> [SGLD_RUNTIME_INTEGRATION.md](SGLD_RUNTIME_INTEGRATION.md)；运行时接入未启动
+> GPU、Habitat、YOLO、OCR、Qwen 视觉模型或任何外部 API。
 
 ---
 
@@ -500,9 +502,10 @@ docs/INSTRUCTION_DECOMPOSITION.md
    可追溯位置，并把该 88 Episode 启动器入库。
 2. **Qwen3.5-4B backend 未接入**：没有已验证 loader 与本地权重。接口已就绪，
    下一步只需注入一个 `CallableBackend`；本模块不做模型下载或类猜测。
-3. **SGLD 未接入运行时**：本轮只做离线的指令解析与查询编译。下一阶段才用
-   生成的 query 对四条 Episode 的原始 RGB 做独立感知实验；在此之前不改变
-   导航行为。
+3. **SGLD 已提供默认关闭的运行时查询接入**：见
+   `docs/SGLD_RUNTIME_INTEGRATION.md`。开关关闭时完全保留原 C 组查询；
+   开启时只改写可安全锚定的地标查询，不改变完整指令、Prompt 模板、L1/L3
+   预算、选择阈值、检索频率或动作行为。仍未进行 88 Episode 导航评测。
 4. **单 STOP 条件**：`stop_condition` 目前只保留最后一个 STOP 子句；多 STOP
    指令（“stop here, then stop there”）需要扩展为列表。
 5. **英文规则**：tokenizer / closed-class lexicon / 关系短语目前是英文；其他

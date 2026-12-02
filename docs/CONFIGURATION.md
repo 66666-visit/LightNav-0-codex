@@ -345,6 +345,7 @@ the WebSocket inference server has no RGB-D map interface.
 | `--spatial_l3_grounder_seed` | `0` | Deterministic seed for the official 1024-point sampling |
 | `--spatial_l3_grounder_selection` | `argmax` | `argmax` is the original d659e57 one-full-instruction/global-argmax path. `eligible` enables joint proposal → ObjectNode → Evidence → formatable-fact filtering (ablation D/E/F) |
 | `--spatial_l3_grounder_landmark_queries` | off | Parse the original instruction once per Episode and send each verbatim target/reference phrase to ViL3DRel. Requires `--spatial_l3_grounder_selection eligible` (ablation E/F). The complete original instruction is still passed to LightNav unchanged |
+| `--instruction_decomposition_enabled` | off | Opt in to SGLD as the source of the C-arm landmark query strings. SGLD runs once per Episode; confirmed/positive object or region phrases are used only when they can be anchored on an existing C-arm landmark. Order, role, target phrase, the complete navigation instruction and all L1/L3 budgets stay unchanged. Parse/validation/conversion failure returns the original C-arm queries. Requires `--memory_enabled`, `--spatial_l3_instance_grounder` and `--spatial_l3_grounder_landmark_queries`. Off leaves every query byte unchanged |
 | `--spatial_l3_grounder_geometry_fallback` | off | When eligible Grounding cannot map a landmark, reuse the unchanged `SpatialGraphAdapter` item for that same landmark. Requires `eligible` (ablation F). A full-instruction query uses the original bounded geometry fallback |
 | `--spatial_l3_grounder_ordered_landmarks` | off | Organize the existing `[Navigation Memory]` block as the ordered instruction plan. Every landmark keeps its verbatim phrase, role and instruction order; a real spatial fact is added only for a landmark with a selected `SpatialGraphAdapter` item. Requires `--spatial_l3_grounder_selection eligible`, `--spatial_l3_grounder_landmark_queries` and `--spatial_l3_instance_grounder` (ablation G for 1012) |
 | `--spatial_l3_grounder_include_missing_landmark_placeholders` | on | H1/H3 rendering switch. With `--spatial_l3_grounder_ordered_landmarks`, keep (default) or omit the coordinate-free `no 3D evidence` skeleton/`Plan:` lines for landmarks without a verified fact. Omitting them releases that budget to real fact lines; `ordered_memory_rendering` in the L3 diagnostic records the resulting line/fact/placeholder counts. Requires ordered landmarks |
@@ -433,6 +434,23 @@ suppress the original L3 injection. Pending admission is written to
 `history_admission_missing_object_id_count` (plus the audit-confirmed and
 cumulative adopted/pending lists). `--spatial_l3_history_admission_mode off`
 is the default and changes no Prompt byte.
+
+`--instruction_decomposition_enabled` is an independent SGLD query-source
+switch; it does not enable or disable C admission. With it on, the manager
+still runs the original C-arm parser and keeps the resulting landmark order,
+roles, target phrases and references. SGLD is called once per Episode and only
+replaces a landmark's `grounding_query` when the compiler emits a confirmed,
+positive object/region phrase that is anchored on that landmark's source span.
+Attributes stay on the phrase only when every extra content word is an SGLD
+recorded attribute; relations, actions, path cues, OCR strings and negations
+are never converted into object queries. Any parse, validation, empty-result or
+mapping failure returns the original C-arm query list. Diagnostics record
+`sgld_enabled`, `sgld_parse_calls`, `original_landmark_queries`,
+`sgld_landmark_queries`, `effective_landmark_queries`, `fallback_reason`, the
+mapped/applied/unmapped counts, and the per-Episode summary in
+`results.jsonl`. The switch does not change the full instruction passed to
+ViL3DRel, L1/L3 query budgets, selection thresholds, retrieval frequency, the
+Prompt template, action decoding or STOP.
 
 The checkpoint, BERT vocab and compiled extension must be local;
 inference never downloads anything. Install the small official-model dependencies with
