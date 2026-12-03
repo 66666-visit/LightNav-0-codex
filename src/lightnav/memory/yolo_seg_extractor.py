@@ -17,6 +17,11 @@ from typing import Any
 
 import numpy as np
 
+from lightnav.inference.torch_threads import (
+    TorchThreadState,
+    preserve_torch_num_threads,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -70,6 +75,9 @@ class YOLOSegExtractor:
         self.last_attempt_step: int | None = None
         self.last_error: str | None = None
         self.last_detection_ms: float | None = None
+        # Thread counts around the last predict call; the guard below restores
+        # the count that Ultralytics' CPU select_device() overwrites.
+        self.last_thread_state: TorchThreadState | None = None
         if model_factory is None:
             try:
                 from ultralytics import YOLO
@@ -87,6 +95,7 @@ class YOLOSegExtractor:
         self.last_attempt_step = None
         self.last_error = None
         self.last_detection_ms = None
+        self.last_thread_state = None
 
     def close_episode(self) -> None:
         self.reset_episode("", "")
@@ -96,10 +105,12 @@ class YOLOSegExtractor:
 
     def extract(self, rgb: np.ndarray, step_id: int) -> list[SegmentationInstance]:
         self.last_detection_ms = None
+        self.last_thread_state = None
         if not self.should_extract(step_id):
             return []
         self.last_attempt_step = step_id
         self.last_error = None
+        thread_state = None
         started = perf_counter()
         try:
             image = np.asarray(rgb)
@@ -108,10 +119,14 @@ class YOLOSegExtractor:
             if min(image.shape[:2]) < 1:
                 raise ValueError("segmentation image must be nonempty")
             bgr = np.ascontiguousarray(image[..., ::-1])
-            results = self._model.predict(
-                source=bgr, conf=self.confidence, device=self.device,
-                verbose=False, save=False, retina_masks=True,
-            )
+            # The first predict builds the predictor, whose CPU select_device()
+            # calls torch.set_num_threads(NUM_THREADS). Save and restore the
+            # count so later CPU interpolation stays on the saved kernel path.
+            with preserve_torch_num_threads() as thread_state:
+                results = self._model.predict(
+                    source=bgr, conf=self.confidence, device=self.device,
+                    verbose=False, save=False, retina_masks=True,
+                )
             return self._parse_results(results, image.shape[:2])
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
@@ -120,6 +135,7 @@ class YOLOSegExtractor:
             return []
         finally:
             self.last_detection_ms = (perf_counter() - started) * 1000.0
+            self.last_thread_state = thread_state
 
     def _parse_results(
         self, results: Any, image_hw: tuple[int, int],

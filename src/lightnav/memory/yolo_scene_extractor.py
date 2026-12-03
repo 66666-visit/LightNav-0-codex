@@ -17,6 +17,10 @@ from typing import Any
 
 import numpy as np
 
+from lightnav.inference.torch_threads import (
+    TorchThreadState,
+    preserve_torch_num_threads,
+)
 from lightnav.memory.schemas import DetectedObject, ObservationPacket, SceneExtraction
 
 logger = logging.getLogger(__name__)
@@ -56,6 +60,9 @@ class YOLOSceneExtractor:
         self.last_attempt_step: int | None = None
         self.last_error: str | None = None
         self.last_detection_ms: float | None = None
+        # Thread counts around the last predict call; the guard below restores
+        # the count that Ultralytics' CPU select_device() overwrites.
+        self.last_thread_state: TorchThreadState | None = None
 
         if model_factory is None:
             try:
@@ -77,6 +84,7 @@ class YOLOSceneExtractor:
         self.last_attempt_step = None
         self.last_error = None
         self.last_detection_ms = None
+        self.last_thread_state = None
 
     def should_extract(self, step_id: int) -> bool:
         """Run on the first frame (step 0) and every N observations thereafter."""
@@ -84,10 +92,12 @@ class YOLOSceneExtractor:
 
     def extract(self, packet: ObservationPacket) -> SceneExtraction:
         self.last_detection_ms = None
+        self.last_thread_state = None
         if not self.should_extract(packet.step_id):
             return SceneExtraction()
         self.last_attempt_step = packet.step_id
         self.last_error = None
+        thread_state = None
         started = perf_counter()
         try:
             rgb = np.asarray(packet.rgb)
@@ -98,10 +108,14 @@ class YOLOSceneExtractor:
             # Ultralytics interprets NumPy arrays as BGR, then converts them to
             # RGB internally. Make a contiguous BGR view for that API.
             bgr = np.ascontiguousarray(rgb[..., ::-1])
-            results = self._model.predict(
-                source=bgr, conf=self.confidence, device=self.device,
-                verbose=False, save=False,
-            )
+            # The first predict builds the predictor, whose CPU select_device()
+            # calls torch.set_num_threads(NUM_THREADS). Save and restore the
+            # count so later CPU interpolation stays on the saved kernel path.
+            with preserve_torch_num_threads() as thread_state:
+                results = self._model.predict(
+                    source=bgr, conf=self.confidence, device=self.device,
+                    verbose=False, save=False,
+                )
             detections = self._parse_results(results)
             if not detections:
                 return SceneExtraction()
@@ -120,11 +134,13 @@ class YOLOSceneExtractor:
             return SceneExtraction()
         finally:
             self.last_detection_ms = (perf_counter() - started) * 1000.0
+            self.last_thread_state = thread_state
 
     def close_episode(self) -> None:
         self.last_attempt_step = None
         self.last_error = None
         self.last_detection_ms = None
+        self.last_thread_state = None
 
     def _parse_results(self, results: Any) -> list[DetectedObject]:
         if not results:

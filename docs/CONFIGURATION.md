@@ -149,6 +149,18 @@ step row could not be created) and never interrupts navigation. It is off by
 default, does not print per-Step logs, and is independent of `--trace_steps`
 and the `--episodes 1` restriction.
 
+Each row also records process-wide torch CPU thread state, because it changes
+the tensors above without changing RGB: `cpu_threads_before_frame_preprocess`
+(sampled before `agent.observe` converts RGB to the model frame),
+`cpu_threads_before_visual_preprocess` with `visual_preprocess_site` (sampled
+before each Processor pass), and `yolo_cpu_threads.{detect,segment}` with the
+`before`, `after` and `restored` counts plus `restore_error` around that YOLO
+call. Ultralytics' CPU `select_device` resets `torch.set_num_threads` when the
+predictor is built on the first `predict`, and PyTorch selects a different CPU
+bilinear interpolation kernel for a multi-threaded pool, so both YOLO
+extractors save the count before `predict` and restore it in a `finally`.
+These fields are observed values only; the probe never calls `set_num_threads`.
+
 For formal R2R validation, use [MEMORY_ABLATION.md](MEMORY_ABLATION.md).
 `scripts/run_memory_ablation.sh` requires `MODEL_PATH`, `YOLO_MODEL_PATH`, and
 `DINO_MODEL_PATH` for the four-arm or topology A/B experiment. `--output-root DIR`

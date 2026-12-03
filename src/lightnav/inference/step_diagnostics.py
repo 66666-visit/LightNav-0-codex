@@ -225,6 +225,26 @@ class StepProbe:
             grid.tolist() if hasattr(grid, "tolist") else grid
         )
 
+    def record_preprocess_threads(
+        self, threads: int | None, *, site: str | None = None,
+    ) -> None:
+        """CPU thread count seen just before the Processor's visual preprocessing."""
+        self.row["cpu_threads_before_visual_preprocess"] = _jsonable(threads)
+        if site is not None:
+            self.row["visual_preprocess_site"] = str(site)
+
+    def record_frame_preprocess_threads(self, threads: int | None) -> None:
+        """CPU thread count seen just before the frame -> model tensor conversion."""
+        self.row["cpu_threads_before_frame_preprocess"] = _jsonable(threads)
+
+    def record_yolo_threads(
+        self, extractor: str, state: dict[str, Any] | None,
+    ) -> None:
+        """Thread counts before/after/restored around one YOLO predict call."""
+        states = self.row.setdefault("yolo_cpu_threads", {})
+        if isinstance(states, dict):
+            states[str(extractor)] = _jsonable(state)
+
     def record_vit_input(self, pixel_values: Any, grid: Any = None) -> None:
         self.row["vit_input_visual"] = tensor_digest(pixel_values)
         self.row["vit_input_video_grid_thw"] = _jsonable(

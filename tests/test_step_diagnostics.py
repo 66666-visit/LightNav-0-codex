@@ -24,6 +24,9 @@ from lightnav.inference.step_diagnostics import (
     StepProbe,
     tensor_digest,
 )
+from lightnav.inference.torch_threads import TorchThreadState
+from lightnav.memory.manager import MemoryManager
+from lightnav.memory.yolo_scene_extractor import YOLOSceneExtractor
 
 
 def _rgb(value: int = 0) -> np.ndarray:
@@ -155,6 +158,9 @@ def test_probe_filters_episode_and_step_and_writes_one_jsonl(tmp_path) -> None:
     )
     probe.record_vit_cache({"hit": 1, "miss": 2}, 3)
     probe.record_vllm([11, 12, 13], torch.zeros(2, 4), torch.tensor([[1, 2, 3]]))
+    probe.record_frame_preprocess_threads(1)
+    probe.record_preprocess_threads(1, site="vit_forward")
+    probe.record_yolo_threads("detect", TorchThreadState(1, 8, 1).as_dict())
     probe.finish(
         raw_text="<traj_1>", action={"action": "velocity_control"},
         decoded={"cluster_id": 1},
@@ -183,6 +189,61 @@ def test_probe_filters_episode_and_step_and_writes_one_jsonl(tmp_path) -> None:
     assert row["raw_output"] == "<traj_1>"
     assert row["decoded_action"] == {"action": "velocity_control"}
     assert row["cluster_id"] == 1
+    assert row["cpu_threads_before_frame_preprocess"] == 1
+    assert row["cpu_threads_before_visual_preprocess"] == 1
+    assert row["visual_preprocess_site"] == "vit_forward"
+    assert row["yolo_cpu_threads"]["detect"] == {
+        "before": 1, "after": 8, "restored": 1, "restore_error": None,
+    }
+
+
+class _ThreadChangingYOLO:
+    """Fake YOLO11n that reproduces ultralytics' CPU thread-count side effect."""
+
+    task = "detect"
+
+    def predict(self, *, source, conf, device, verbose, save):
+        torch.set_num_threads(8)
+        boxes = SimpleNamespace(
+            cls=np.asarray([0.0], dtype=np.float32),
+            conf=np.asarray([0.9], dtype=np.float32),
+            xyxy=np.asarray([[1.0, 1.0, 3.0, 3.0]], dtype=np.float32),
+        )
+        return [SimpleNamespace(boxes=boxes, names={0: "chair"})]
+
+
+def test_policy_jsonl_records_yolo_and_frame_preprocess_thread_counts(tmp_path) -> None:
+    original = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        weights = tmp_path / "yolo11n.pt"
+        weights.write_bytes(b"fake local weights: model_factory prevents loading")
+        extractor = YOLOSceneExtractor(
+            str(weights), device="cpu", every_n_steps=1,
+            model_factory=lambda _: _ThreadChangingYOLO(),
+        )
+        centroids = np.zeros((4, 10, 3), dtype=np.float32)
+        centroids[1, :, 0] = 0.25
+        path = tmp_path / "step_diagnostics.jsonl"
+        policy = TrajVocabVLNCEPolicy(
+            _ProbeEngine(), centroids, dt=1.0, lin_vel_range=(0.0, 0.3),
+            ang_vel_range=(-30.0, 30.0), num_history_frames=2,
+            memory_enabled=True, memory_manager=MemoryManager(extractor=extractor),
+            step_diagnostics=StepDiagnostics(StepDiagnosticsConfig(
+                enabled=True, episode_ids=("316",), max_step=12, output_path=str(path),
+            )),
+        )
+        actions = _run(policy, 1)
+
+        assert len(actions) == 1
+        assert torch.get_num_threads() == 1
+        row = json.loads(path.read_text().splitlines()[0])
+        assert row["cpu_threads_before_frame_preprocess"] == 1
+        assert row["yolo_cpu_threads"]["detect"] == {
+            "before": 1, "after": 8, "restored": 1, "restore_error": None,
+        }
+    finally:
+        torch.set_num_threads(original)
 
 
 def test_off_and_on_paths_make_the_same_inference_calls(tmp_path) -> None:

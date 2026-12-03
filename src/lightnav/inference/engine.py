@@ -13,6 +13,7 @@ import torch
 from lightnav.inference.model import ModelBundle
 from lightnav.inference.samples import build_tracking_sample, build_vln_traj_sample
 from lightnav.inference.token_diagnostics import memory_token_checks, token_ids_sha256
+from lightnav.inference.torch_threads import current_cpu_threads
 from lightnav.inference.vit_cache import VitTubeletCache
 
 
@@ -443,6 +444,9 @@ class VLNInferenceEngine:
         max_tok = max_new_tokens or self.max_new_tokens
 
         if self.backend == "hf":
+            self._probe_call(
+                "record_preprocess_threads", current_cpu_threads(), site="hf_generate",
+            )
             inputs = self.bundle.data_processor.process_sample(
                 sample,
                 add_generation_prompt=True,
@@ -726,6 +730,9 @@ class VLNInferenceEngine:
         (cache affects speed only, never output).
         """
         proc_t0 = time.monotonic()
+        self._probe_call(
+            "record_preprocess_threads", current_cpu_threads(), site="vit_forward",
+        )
         inputs = self.bundle.data_processor.process_sample(
             sample, add_generation_prompt=True, validate_video_shapes=False,
         )
@@ -787,6 +794,10 @@ class VLNInferenceEngine:
             **sample,
             "_vit_cached_keys": self._processor_vit_cached_keys(vit_cache, frame_hw),
         }
+        self._probe_call(
+            "record_preprocess_threads", current_cpu_threads(),
+            site="vit_forward_cached",
+        )
         inputs = self.bundle.data_processor.process_sample(
             cached_sample, add_generation_prompt=True, validate_video_shapes=False,
         )

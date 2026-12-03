@@ -27,6 +27,7 @@ import numpy as np
 
 from lightnav.inference.samples import build_vln_traj_sample
 from lightnav.inference.step_diagnostics import StepDiagnostics
+from lightnav.inference.torch_threads import current_cpu_threads
 from lightnav.tracking import TrackingAgent
 from lightnav.velocity import first_waypoint_to_velocity_cmd
 from lightnav.vln_utils import parse_rvq_action_tokens, parse_traj_token
@@ -375,6 +376,44 @@ class TrajVocabVLNCEPolicy:
                 self._record_diagnostic_error("record_history", exc)
             return
 
+    def _record_probe_field(self, method: str, *args: Any, **kwargs: Any) -> None:
+        """Invoke one read-only probe recorder; diagnostics never break act()."""
+        probe = self._active_step_probe
+        if probe is None:
+            return
+        try:
+            getattr(probe, method)(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never break act()
+            try:
+                probe.record_error(method, exc)
+            except Exception:  # noqa: BLE001
+                self._record_diagnostic_error(method, exc)
+
+    def _record_yolo_threads(self, probe) -> None:
+        """Record the thread counts around this step's YOLO calls, if any ran."""
+        manager = self.memory_manager
+        if manager is None:
+            return
+        step = probe.row.get("step")
+        extractors = (
+            ("detect", getattr(manager, "extractor", None)),
+            ("segment", getattr(manager, "spatial_extractor", None)),
+        )
+        for name, extractor in extractors:
+            if extractor is None or getattr(extractor, "last_attempt_step", None) != step:
+                continue
+            state = getattr(extractor, "last_thread_state", None)
+            if state is None:
+                continue
+            payload = state.as_dict() if hasattr(state, "as_dict") else state
+            try:
+                probe.record_yolo_threads(name, payload)
+            except Exception as exc:  # noqa: BLE001 - diagnostics must never break act()
+                try:
+                    probe.record_error("record_yolo_threads", exc)
+                except Exception:  # noqa: BLE001
+                    self._record_diagnostic_error("record_yolo_threads", exc)
+
     def _finish_step_probe(
         self, probe, *, raw_text: str | None, action: Any, error: str | None,
     ) -> None:
@@ -393,6 +432,7 @@ class TrajVocabVLNCEPolicy:
                     probe.record_error("get_info", exc)
                 except Exception:  # noqa: BLE001
                     self._record_diagnostic_error("get_info", exc)
+        self._record_yolo_threads(probe)
         try:
             probe.finish(
                 raw_text=raw_text, action=action, error=error, decoded=decoded,
@@ -1482,6 +1522,9 @@ class TrajVocabVLNCEPolicy:
         self.last_prompt_text = None
         self.last_memory_text = ""
         diagnostic: dict[str, Any] | None = None
+        self._record_probe_field(
+            "record_frame_preprocess_threads", current_cpu_threads(),
+        )
         self.agent.observe(obs["rgb"])
         self._record_step_history()
         prompt_mode_enabled = bool(
