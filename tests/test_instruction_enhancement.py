@@ -723,3 +723,410 @@ def test_offline_audit_script_strips_labels_and_writes_artifacts(tmp_path: Path)
     assert all(row["full_prompt_budget_ok"] is True for row in jsonl_rows)
     assert (audit_out / "audit_88.csv").is_file()
     assert (audit_out / "audit_88.md").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 5. E4-Selective (adaptive_spatial_selective): gate invariants, multi-direction
+#    handling, runtime budget fallback, and episode-level diagnostics persistence
+# ---------------------------------------------------------------------------
+
+
+def test_selective_spatial_accept_is_verbatim_e3_and_reject_is_exact_f6():
+    accepted_cases = (
+        "Exit the studio through the doorway to the right. Continue down the corridor and wait by the bench.",
+        "With the large window on your left, walk forward down the hallway and enter the dining area.",
+        "Walk past the shelf and down the corridor to the left of the double doors. Stop at the desk.",
+    )
+    rejected_cases = (
+        # Final target emphasis (role == "final"): must be rejected even if early clause also has a side cue.
+        "Walk around the chairs on the right, then go straight. Stop behind the first lectern.",
+        # Late clause (clause_index >= 2) egocentric cue.
+        "Exit the lounge. Walk past the bookcase. Enter the hallway on the right. Wait at the desk.",
+        # Pure ordinal noun phrase.
+        "Exit the office. Turn left into the second doorway. Wait near the lamp.",
+        # Surface attribute (not egocentric lateral/orientation).
+        "Walk down the corridor past two vases on the floor. Enter the study and wait.",
+        # Negation instruction.
+        "Walk through the room without the green rug and enter the hallway. Stop by the door.",
+        # Conditional branch.
+        "Walk down the hall. If you see a blue painting on the left, turn around and go back.",
+        # Dangling referent after 'of'.
+        "Walk to the bottom of the stairs to the left of this point. Continue to the archway.",
+        # Cross-constituent / quoted OCR span.
+        "Turn left and climb the steps. Turn right at door across from the word 'STUDIO' into lounge. Stop at sofa.",
+        # Malformed stacked preposition typo.
+        "Go straight and turn right in front of the towards the wooden cabinet. Enter the room and wait.",
+    )
+
+    bundle = SimpleNamespace(
+        video_fps=4,
+        predict_horizon=10,
+        action_method="rvq",
+        slowfast_tiers=[
+            {"name": "current", "age_lo": 0, "age_hi": 1, "mode": "dense", "pool_spatial": 1, "pool_mode": "avg"},
+        ],
+    )
+    video = torch.zeros((1, 3, 4, 4), dtype=torch.float32)
+    rvq_tail = "Predict your future trajectory as a sequence of coarse-to-fine trajectory tokens. "
+
+    for instr in accepted_cases:
+        res_e3 = enhance_instruction(instr, "adaptive_spatial")
+        res_sel = enhance_instruction(instr, "adaptive_spatial_selective")
+        assert res_e3.guidance != ""
+        assert res_sel.guidance == res_e3.guidance
+        assert res_sel.guidance_tokens == res_e3.guidance_tokens
+        assert res_sel.selective_gate is not None
+        assert res_sel.selective_gate.accepted is True
+        assert res_sel.selective_gate.e3_candidate_guidance == res_e3.guidance
+        assert res_sel.selective_gate.rejection_reasons == ()
+        assert all(res_sel.selective_gate.gate_checks.values())
+
+        sample = build_vln_traj_sample(video, instr, [0], bundle, prompt_guidance=res_sel.guidance)
+        prompt = sample["conversations"][0]["value"]
+        assert f"<navigation_task>{instr}</navigation_task>" in prompt
+        assert prompt.endswith(rvq_tail)
+
+    for instr in rejected_cases:
+        res_off = enhance_instruction(instr, "off")
+        res_sel = enhance_instruction(instr, "adaptive_spatial_selective")
+        assert res_sel.guidance == ""
+        assert res_sel.guidance_tokens == 0
+        assert res_sel.selective_gate is not None
+        assert res_sel.selective_gate.accepted is False
+        assert len(res_sel.selective_gate.rejection_reasons) >= 1
+
+        sample_off = build_vln_traj_sample(video, instr, [0], bundle, prompt_guidance=res_off.guidance)
+        sample_sel = build_vln_traj_sample(video, instr, [0], bundle, prompt_guidance=res_sel.guidance)
+        assert sample_sel["conversations"][0]["value"] == sample_off["conversations"][0]["value"]
+
+
+def test_selective_spatial_checks_actual_selected_e3_constraint_not_other_clause():
+    # Clause 0 has a valid early egocentric cue ("on the right"), BUT Clause 2 has a final
+    # spatial target ("behind the first desk"), so E3 actually selects the final target.
+    # Selective gate MUST reject based on E3's actual selected constraint, never Clause 0.
+    instr = "Exit through the door on the right. Go straight down the hall. Stop behind the first desk."
+    res_e3 = enhance_instruction(instr, "adaptive_spatial")
+    assert res_e3.guidance.startswith("Identify the exact destination:")
+
+    res_sel = enhance_instruction(instr, "adaptive_spatial_selective")
+    assert res_sel.guidance == ""
+    assert res_sel.selective_gate is not None
+    assert res_sel.selective_gate.accepted is False
+    assert res_sel.selective_gate.role == "final"
+    assert res_sel.selective_gate.e3_candidate_guidance == res_e3.guidance
+    assert "final_target_emphasis_rejected" in res_sel.selective_gate.rejection_reasons
+
+
+def test_selective_spatial_multi_direction_action_reference_and_stage_semantics():
+    # 1) Orientation anchor on right + subsequent forward/left motion: NOT a conflict.
+    anchor_then_left = (
+        "With the wide window to your right, head forward and to your left toward the stairs. "
+        "Continue past the stairs and enter the room ahead."
+    )
+    r_anchor = enhance_instruction(anchor_then_left, "adaptive_spatial_selective")
+    assert r_anchor.selective_gate is not None
+    assert r_anchor.selective_gate.accepted is True
+    assert r_anchor.guidance == enhance_instruction(anchor_then_left, "adaptive_spatial").guidance
+
+    # 2) Early Clause 0 left + later Clause 2 right: stage-ordered, NOT a conflict.
+    early_left_later_right = (
+        "Walk through the archway to the left. Go straight down the corridor. "
+        "Turn right at the staircase and wait by the bench."
+    )
+    r_staged = enhance_instruction(early_left_later_right, "adaptive_spatial_selective")
+    assert r_staged.selective_gate is not None
+    assert r_staged.selective_gate.accepted is True
+    assert r_staged.guidance == enhance_instruction(early_left_later_right, "adaptive_spatial").guidance
+
+    # 3) Prior Clause 0 opposite turn (right) before Clause 1 cue (to the left): REJECT.
+    prior_opposite = (
+        "Turn right out of the kitchen. Enter the hallway to the left. Wait by the lamp."
+    )
+    r_prior = enhance_instruction(prior_opposite, "adaptive_spatial_selective")
+    assert r_prior.guidance == ""
+    assert r_prior.selective_gate is not None
+    assert "prior_stage_opposite_direction_conflict" in r_prior.selective_gate.rejection_reasons
+
+    # 4) Same-clause opposite turn (turn left ... on the right): REJECT.
+    same_clause_opposite = (
+        "Turn left toward the doorway on the right. Walk inside and stop by the desk."
+    )
+    r_same = enhance_instruction(same_clause_opposite, "adaptive_spatial_selective")
+    assert r_same.guidance == ""
+    assert r_same.selective_gate is not None
+    assert "same_clause_action_direction_conflict" in r_same.selective_gate.rejection_reasons
+
+    # 5) Subordinate temporal scope ('until you reach the doorway on the right'): REJECT.
+    subordinate_scope = (
+        "Walk forward along the corridor until you reach the doorway on the right. Wait there."
+    )
+    r_sub = enhance_instruction(subordinate_scope, "adaptive_spatial_selective")
+    assert r_sub.guidance == ""
+    assert r_sub.selective_gate is not None
+    assert "subordinate_temporal_scope_conflict" in r_sub.selective_gate.rejection_reasons
+
+
+def test_selective_spatial_respects_35_token_cap_and_runtime_budget_fallback_recording():
+    instr = "Exit the studio through the doorway to the right. Continue down the corridor and wait by the bench."
+    # 35-token hard cap via inflated tokenizer -> rejected cleanly.
+    res_capped = enhance_instruction(
+        instr,
+        "adaptive_spatial_selective",
+        token_counter=lambda text: len(text.split()) * 6,
+    )
+    assert res_capped.guidance == ""
+    assert res_capped.selective_gate is not None
+    assert res_capped.selective_gate.accepted is False
+    assert any("guidance_exceeds_hard_token_cap" in r for r in res_capped.selective_gate.rejection_reasons)
+
+    # Runtime full-prompt context budget overflow triggers fallback AND records it in episode diagnostic.
+    probe_engine = _FakeEngine(model_max_length=2560, max_new_tokens=64, video_token_overhead=120)
+    base_sample = build_vln_traj_sample(
+        torch.zeros((1, 3, 4, 4)), instr, [0], probe_engine.bundle,
+    )
+    base_words = len(base_sample["conversations"][0]["value"].split())
+    tight_limit = base_words + 120 + 64 + 1 + 2
+
+    eng = _FakeEngine(model_max_length=tight_limit, max_new_tokens=64, video_token_overhead=120)
+    pol = _build_c_style_policy(eng, mode="adaptive_spatial_selective", memory_enabled=True)
+    pol.reset(_make_obs(instr), memory_episode_id="9001", memory_scene_id="scene_a")
+    assert pol.prompt_guidance != ""
+
+    pol.act(_make_obs(instr, step=0))
+    step_enh = pol.last_memory_diagnostic["instruction_enhancement"]
+    assert step_enh["guidance_budget_fallback"] is True
+    assert step_enh["active_guidance"] == ""
+
+    ep_diag = pol.build_episode_enhancement_diagnostic(
+        episode_id="episode_000",
+        habitat_episode_id="9001",
+        scene_id="scene_a",
+    )
+    assert ep_diag is not None
+    assert ep_diag["mode"] == "adaptive_spatial_selective"
+    assert ep_diag["original_instruction"] == instr
+    assert ep_diag["e3_candidate_guidance"] == enhance_instruction(instr, "adaptive_spatial").guidance
+    assert ep_diag["adopted_guidance"] == ep_diag["e3_candidate_guidance"]
+    assert ep_diag["accepted"] is True
+    assert ep_diag["clause_index"] == 0
+    assert ep_diag["role"] == "intermediate"
+    assert ep_diag["kind"] == "attribute_clause"
+    assert ep_diag["selected_spatial_constraint"] is not None
+    assert ep_diag["token_count_source"] == "tokenizer"
+    assert ep_diag["runtime_budget_fallback_any"] is True
+    assert ep_diag["runtime_budget_fallback_count"] == 1
+    assert ep_diag["runtime_budget_fallback_steps"] == [0]
+
+
+def test_selective_spatial_preserves_memory_interface_and_prompt_diagnostic_row():
+    from lightnav.habitat.prompt_artifacts import prompt_diagnostic_row
+
+    instr = "Exit the kitchen through the doorway to the right. Walk past the counters and wait by the bench."
+    eng_off = _FakeEngine(use_char_tokenizer=False)
+    pol_off = _build_c_style_policy(eng_off, mode="off", memory_enabled=True, detected_label="counters")
+
+    eng_sel = _FakeEngine(use_char_tokenizer=False)
+    pol_sel = _build_c_style_policy(
+        eng_sel, mode="adaptive_spatial_selective", memory_enabled=True, detected_label="counters",
+    )
+
+    pol_off.reset(_make_obs(instr), memory_episode_id="777", memory_scene_id="s1")
+    pol_sel.reset(_make_obs(instr), memory_episode_id="777", memory_scene_id="s1")
+    pol_off.act(_make_obs(instr, step=0))
+    pol_sel.act(_make_obs(instr, step=0))
+
+    assert pol_sel.instruction == instr
+    assert pol_sel.memory_manager.working.state.instruction == instr
+    assert parse_instruction_landmarks(pol_sel.memory_manager.working.state.instruction) == (
+        parse_instruction_landmarks(pol_off.memory_manager.working.state.instruction)
+    )
+    assert pol_off.last_memory_text != ""
+    assert pol_sel.last_memory_text == pol_off.last_memory_text
+    assert pol_sel.prompt_guidance == enhance_instruction(instr, "adaptive_spatial").guidance
+    assert pol_sel.prompt_guidance != ""
+    assert pol_sel.prompt_guidance in pol_sel.last_prompt_text
+    assert f"<navigation_task>{instr}</navigation_task>" in pol_sel.last_prompt_text
+
+    # prompt_diagnostic_row preserves instruction_enhancement in prompt_diagnostics.jsonl.
+    flat_row = prompt_diagnostic_row(
+        pol_sel.last_memory_diagnostic,
+        episode_id="episode_000",
+        habitat_episode_id="777",
+        scene_id="s1",
+    )
+    assert "instruction_enhancement" in flat_row
+    assert flat_row["instruction_enhancement"]["mode"] == "adaptive_spatial_selective"
+    assert flat_row["instruction_enhancement"]["active_guidance"] == pol_sel.prompt_guidance
+    assert flat_row["instruction_enhancement"]["accepted"] is True
+
+
+def test_episode_enhancement_diagnostics_jsonl_write_and_merge(tmp_path: Path):
+    from lightnav.habitat.prompt_artifacts import (
+        INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME,
+        append_instruction_enhancement_diagnostic,
+        merge_instruction_enhancement_diagnostics,
+    )
+
+    s0 = tmp_path / "shard_0"
+    s1 = tmp_path / "shard_1"
+    for shard, ep_id, instr in (
+        (s0, "101", "Exit through the door to the right. Walk forward and wait by the sofa."),
+        (s1, "102", "Walk around the pews on the right. Stop behind the first podium."),
+    ):
+        eng = _FakeEngine()
+        pol = _build_c_style_policy(eng, mode="adaptive_spatial_selective", memory_enabled=False)
+        pol.reset(_make_obs(instr), memory_episode_id=ep_id, memory_scene_id="sc1")
+        pol.act(_make_obs(instr, step=0))
+        row = pol.build_episode_enhancement_diagnostic(
+            episode_id=f"episode_{ep_id}",
+            habitat_episode_id=ep_id,
+            scene_id="sc1",
+        )
+        assert row is not None
+        append_instruction_enhancement_diagnostic(
+            shard / INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME, row,
+        )
+
+    summary = merge_instruction_enhancement_diagnostics(tmp_path, [s0, s1])
+    merged_path = tmp_path / INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME
+    assert summary["rows"] == 2
+    assert merged_path.is_file() and merged_path.stat().st_size > 0
+    rows = [json.loads(line) for line in merged_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert rows[0]["accepted"] is True
+    assert rows[0]["adopted_guidance"] == rows[0]["e3_candidate_guidance"]
+    assert rows[1]["accepted"] is False
+    assert rows[1]["adopted_guidance"] == ""
+    assert "final_target_emphasis_rejected" in rows[1]["rejection_reasons"]
+
+    # Empty shard fails loudly.
+    empty_shard = tmp_path / "shard_empty"
+    empty_shard.mkdir()
+    (empty_shard / INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME).write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        merge_instruction_enhancement_diagnostics(tmp_path / "bad_merge", [empty_shard])
+
+
+def test_runner_persists_nonempty_episode_enhancement_diagnostics(tmp_path: Path):
+    from lightnav.habitat.prompt_artifacts import INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME
+    from lightnav.habitat.runner import run_habitat_eval
+
+    episodes = [
+        {
+            "episode_id": "1001",
+            "scene_id": "mp3d/scA/scA.glb",
+            "instruction": "Exit the room through the doorway to the right. Continue forward and wait by the table.",
+        },
+        {
+            "episode_id": "1002",
+            "scene_id": "mp3d/scA/scA.glb",
+            "instruction": "Walk around the chairs on the right. Stop behind the first lectern.",
+        },
+    ]
+
+    class _FakeEnv:
+        def __init__(self) -> None:
+            self._idx = -1
+
+        def get_config(self) -> dict:
+            return {
+                "habitat_time_step": 0.25,
+                "lin_vel_range": (0.0, 1.0),
+                "ang_vel_range": (-30.0, 30.0),
+            }
+
+        def get_episode_manifest(self) -> dict:
+            return {
+                "split": "val_unseen",
+                "expected_count": len(episodes),
+                "episodes": [
+                    {"scene_id": e["scene_id"], "episode_id": e["episode_id"]}
+                    for e in episodes
+                ],
+            }
+
+        def reset(self):
+            self._idx += 1
+            if self._idx >= len(episodes):
+                return None, {}
+            ep = episodes[self._idx]
+            obs = _make_obs(ep["instruction"], step=0)
+            info = {
+                "episode_id": ep["episode_id"],
+                "raw_episode_id": ep["episode_id"],
+                "scene_id": ep["scene_id"],
+                "distance_to_goal": 1.0,
+                "habitat_time_step": 0.25,
+                "lin_vel_range": (0.0, 1.0),
+                "ang_vel_range": (-30.0, 30.0),
+            }
+            return obs, info
+
+        def step(self, action):
+            del action
+            ep = episodes[self._idx]
+            obs = _make_obs(ep["instruction"], step=1)
+            info = {
+                "episode_id": ep["episode_id"],
+                "raw_episode_id": ep["episode_id"],
+                "scene_id": ep["scene_id"],
+                "distance_to_goal": 0.5,
+                "success": 1.0,
+                "oracle_success": 1.0,
+                "spl": 1.0,
+                "ndtw": 1.0,
+                "soft_spl": 1.0,
+                "path_length": 1.0,
+                "termination_reason": "agent_stop",
+            }
+            return obs, 0.0, True, False, info
+
+        def close(self) -> None:
+            pass
+
+    centroids_file = tmp_path / "centroids.npy"
+    np.save(centroids_file, _make_centroids())
+
+    # 1) adaptive_spatial_selective writes non-empty episode-level diagnostics file.
+    out_sel = tmp_path / "run_sel"
+    cfg_sel = HabitatEvalConfig(
+        model_path="/tmp/ckpt",
+        traj_vocab_path=str(centroids_file),
+        output_dir=str(out_sel),
+        episodes=2,
+        max_steps=5,
+        instruction_enhancement_mode="adaptive_spatial_selective",
+    )
+    run_habitat_eval(
+        cfg_sel,
+        engine_factory=lambda _c: ((eng := _FakeEngine()), eng.bundle),
+        env_factory=lambda _c: _FakeEnv(),
+    )
+    diag_file = out_sel / INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME
+    assert diag_file.is_file() and diag_file.stat().st_size > 0
+    rows = [json.loads(line) for line in diag_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert [r["habitat_episode_id"] for r in rows] == ["1001", "1002"]
+    assert rows[0]["accepted"] is True
+    assert rows[0]["adopted_guidance"] == rows[0]["e3_candidate_guidance"]
+    assert rows[1]["accepted"] is False
+    assert rows[1]["adopted_guidance"] == ""
+    assert rows[1]["e3_candidate_guidance"] != ""
+    assert "final_target_emphasis_rejected" in rows[1]["rejection_reasons"]
+
+    # 2) off mode does NOT create instruction_enhancement_diagnostics.jsonl (F6 equivalence).
+    out_off = tmp_path / "run_off"
+    cfg_off = HabitatEvalConfig(
+        model_path="/tmp/ckpt",
+        traj_vocab_path=str(centroids_file),
+        output_dir=str(out_off),
+        episodes=2,
+        max_steps=5,
+        instruction_enhancement_mode="off",
+    )
+    run_habitat_eval(
+        cfg_off,
+        engine_factory=lambda _c: ((eng := _FakeEngine()), eng.bundle),
+        env_factory=lambda _c: _FakeEnv(),
+    )
+    assert not (out_off / INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME).exists()

@@ -811,6 +811,24 @@ if [ "$prompt_mode" != legacy ] || [ "$prompt_measurement" -eq 1 ]; then
         "$CLIENT_PYTHON" -m lightnav.habitat.prompt_artifacts merge \
             --root "$OUTPUT_ROOT" "${shard_dirs[@]}"
 fi
+has_enh_diag=0
+for ((i = 0; i < N; i++)); do
+    if [ -f "$OUTPUT_ROOT/shard_$i/instruction_enhancement_diagnostics.jsonl" ]; then
+        has_enh_diag=1
+        break
+    fi
+done
+if [ "$has_enh_diag" -eq 1 ]; then
+    if [ "$FAILED" -ne 0 ]; then
+        echo "$TAG ERROR: instruction enhancement shard failed; refusing to merge enhancement diagnostics" >&2
+        exit 1
+    fi
+    enh_shard_dirs=()
+    for ((i = 0; i < N; i++)); do enh_shard_dirs+=("$OUTPUT_ROOT/shard_$i"); done
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+        "$CLIENT_PYTHON" -m lightnav.habitat.prompt_artifacts merge-enhancement \
+            --root "$OUTPUT_ROOT" "${enh_shard_dirs[@]}"
+fi
 if [ "$STRICT_FULL_EVAL" = 1 ] && [ "$FAILED" -eq 0 ]; then
     verify_args=(verify "$OUTPUT_ROOT")
     [ -n "$EPISODE_MANIFEST_PATH" ] && verify_args+=(--shared "$EPISODE_MANIFEST_PATH")

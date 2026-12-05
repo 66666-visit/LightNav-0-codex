@@ -276,17 +276,25 @@ def audit_instructions(
                 else "FAIL"
             )
 
+            gate_dict = res.selective_gate.to_dict() if res.selective_gate is not None else None
             records.append({
                 "episode_id": ep_id,
                 "mode": mode,
                 "original_instruction": raw,
                 "original_prompt": orig_prompt,
                 "original_prompt_sha256": hashlib.sha256(orig_prompt.encode("utf-8")).hexdigest(),
+                "e3_candidate_guidance": gate_dict["e3_candidate_guidance"] if gate_dict is not None else None,
                 "enhanced_guidance": res.guidance,
                 "enhanced_prompt": enhanced_prompt,
                 "enhanced_prompt_sha256": hashlib.sha256(enhanced_prompt.encode("utf-8")).hexdigest(),
                 "triggered_rules": list(res.triggered_rules),
                 "fallback_reason": res.fallback_reason,
+                "selected_spatial_constraint": gate_dict["selected_spatial_constraint"] if gate_dict is not None else None,
+                "clause_index": gate_dict["clause_index"] if gate_dict is not None else None,
+                "role": gate_dict["role"] if gate_dict is not None else None,
+                "kind": gate_dict["kind"] if gate_dict is not None else None,
+                "gate_checks": gate_dict["gate_checks"] if gate_dict is not None else {},
+                "rejection_reasons": gate_dict["rejection_reasons"] if gate_dict is not None else [],
                 "semantic_structure": res.structure.to_dict(),
                 "orig_instruction_tokens": orig_instr_tokens,
                 "orig_prompt_tokens": orig_prompt_tokens,
@@ -328,8 +336,13 @@ def write_audit_outputs(
         "episode_id",
         "mode",
         "original_instruction",
+        "e3_candidate_guidance",
         "triggered_rules",
         "fallback_reason",
+        "clause_index",
+        "role",
+        "kind",
+        "rejection_reasons",
         "enhanced_guidance",
         "orig_prompt_tokens",
         "enhanced_prompt_tokens",
@@ -347,6 +360,7 @@ def write_audit_outputs(
         for rec in records:
             row = {k: rec.get(k) for k in csv_fields}
             row["triggered_rules"] = "+".join(rec["triggered_rules"])
+            row["rejection_reasons"] = ";".join(rec.get("rejection_reasons") or [])
             writer.writerow(row)
 
     lines: list[str] = [

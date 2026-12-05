@@ -24,14 +24,15 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
-#: Supported experiment modes (E0-E5).
+#: Supported experiment modes (E0-E5 + E4-Selective).
 INSTRUCTION_ENHANCEMENT_MODES: tuple[str, ...] = (
-    "off",              # E0: original F6 C baseline
-    "static_uniform",   # E1: historical B-group uniform static guidance
-    "adaptive_seq",     # E2: Rule-SEQ only
-    "adaptive_spatial", # E3: Rule-SPATIAL only
-    "adaptive_stop",    # E4: Rule-STOP only
-    "adaptive_full",    # E5: full adaptive (1-2 non-redundant cues)
+    "off",                        # E0: original F6 C baseline
+    "static_uniform",             # E1: historical B-group uniform static guidance
+    "adaptive_seq",               # E2: Rule-SEQ only
+    "adaptive_spatial",           # E3: Rule-SPATIAL only
+    "adaptive_spatial_selective", # E4-Selective: gated Rule-SPATIAL (accept E3 verbatim or F6 fallback)
+    "adaptive_stop",              # E4: Rule-STOP only
+    "adaptive_full",              # E5: full adaptive (1-2 non-redundant cues)
 )
 
 #: Exact historical B-group static guidance (byte-for-byte match to A_vs_B.patch).
@@ -281,6 +282,38 @@ class InstructionStructure:
 
 
 @dataclass(frozen=True)
+class SelectiveSpatialGateDecision:
+    """Deterministic audit record for E4-Selective gating over an E3 candidate."""
+
+    accepted: bool
+    e3_candidate_guidance: str
+    e3_candidate_tokens: int
+    selected_spatial_constraint: dict[str, Any] | None
+    clause_index: int | None
+    role: str | None
+    kind: str | None
+    gate_checks: dict[str, bool]
+    rejection_reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accepted": self.accepted,
+            "e3_candidate_guidance": self.e3_candidate_guidance,
+            "e3_candidate_tokens": self.e3_candidate_tokens,
+            "selected_spatial_constraint": (
+                dict(self.selected_spatial_constraint)
+                if self.selected_spatial_constraint is not None
+                else None
+            ),
+            "clause_index": self.clause_index,
+            "role": self.role,
+            "kind": self.kind,
+            "gate_checks": dict(self.gate_checks),
+            "rejection_reasons": list(self.rejection_reasons),
+        }
+
+
+@dataclass(frozen=True)
 class InstructionEnhancementResult:
     """Output of one episode-level instruction enhancement call."""
 
@@ -293,9 +326,10 @@ class InstructionEnhancementResult:
     token_count_source: str
     guard_passed: bool
     structure: InstructionStructure
+    selective_gate: SelectiveSpatialGateDecision | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "mode": self.mode,
             "original_instruction": self.original_instruction,
             "guidance": self.guidance,
@@ -306,6 +340,9 @@ class InstructionEnhancementResult:
             "guard_passed": self.guard_passed,
             "structure": self.structure.to_dict(),
         }
+        if self.selective_gate is not None:
+            payload["selective_gate"] = self.selective_gate.to_dict()
+        return payload
 
 
 def estimate_token_count(text: str) -> int:
@@ -739,6 +776,299 @@ def _build_seq_sentence(structure: InstructionStructure) -> tuple[str | None, li
     return f"Follow in order: first {_lowercase_lead(s1)}, then {_lowercase_lead(s2)}.", [s1, s2]
 
 
+# -- E4-Selective: frozen linguistic gate patterns (instruction-only, no IDs/labels) --
+
+# Explicit egocentric lateral side modifier: "to the left", "on the far right", "to the left of <NP>".
+_SELECTIVE_EGO_SIDE_RE = re.compile(
+    r"^(?:to|on)\s+the\s+(?:far\s+)?(?P<dir>left|right)(?:\s+side)?"
+    r"(?:\s+of\s+(?P<ref>[A-Za-z0-9][A-Za-z0-9' -]{1,36}))?$",
+    re.IGNORECASE,
+)
+
+# Explicit egocentric landmark-orientation anchor: "With <NP> to/on your left/right (side)".
+_SELECTIVE_EGO_ANCHOR_RE = re.compile(
+    r"^with\s+(?P<ref>[A-Za-z0-9][A-Za-z0-9' -]{1,40})\s+(?:to|on)\s+your\s+"
+    r"(?P<dir>left|right)(?:\s+side)?$",
+    re.IGNORECASE,
+)
+
+# Cross-constituent / subordinate clause boundary words that must not be spliced inside a span.
+_SELECTIVE_CROSS_CONSTITUENT_RE = re.compile(
+    r"\b(?:into|onto|past|through|until|before|after|when|while|then|"
+    r"where|which|that|stop|wait|stand|stay)\b",
+    re.IGNORECASE,
+)
+
+# Ungrammatical stacked prepositions / split typos indicating unreliable clause syntax.
+_SELECTIVE_MALFORMED_PREP_RE = re.compile(
+    r"\b(?:of|to|in|on|at|from|by)\s+(?:the\s+)?(?:towards|toward|into|onto)\b",
+    re.IGNORECASE,
+)
+
+# Dangling deictic / pronominal referent after "of" (e.g. "of it", "of this point").
+_SELECTIVE_DANGLING_REF_RE = re.compile(
+    r"^(?:it|them|this|that|here|there|one|ones)(?:\s+(?:point|one|side|way))?$",
+    re.IGNORECASE,
+)
+
+# Subordinate temporal markers that defer a lateral cue until after a prior traversal.
+_SELECTIVE_TEMPORAL_SUBORD_RE = re.compile(
+    r"\b(?:until|before|after|when|while)\b",
+    re.IGNORECASE,
+)
+
+# Explicit egocentric motion/turn direction tokens inside a clause.
+_SELECTIVE_MOTION_DIR_RE = re.compile(
+    r"\b(?:"
+    r"(?:turn|veer|bear|go|walk|head|move|step|keep)\s+(?:a\s+)?(?:sharp\s+|slight\s+|slightly\s+|hard\s+)?(?P<d1>left|right)"
+    r"|(?:make|take)\s+(?:a\s+|the\s+)?(?:sharp\s+|slight\s+|hard\s+|first\s+|second\s+|next\s+)?(?P<d2>left|right)"
+    r"|(?:to|on)\s+the\s+(?:far\s+)?(?P<d3>left|right)"
+    r"|(?:to|on)\s+your\s+(?:immediate\s+)?(?P<d4>left|right)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def select_e3_spatial_constraint(structure: InstructionStructure) -> dict[str, Any] | None:
+    """Return the exact spatial/negation constraint selected by E3 ``adaptive_spatial``."""
+    if structure.negation_constraints:
+        neg_clause = next((c for c in structure.clauses if c.has_negation), None)
+        final_spatial = [c for c in structure.spatial_constraints if c["role"] == "final"]
+        target = (
+            str(structure.final_stop["target"])
+            if (final_spatial and structure.final_stop is not None)
+            else None
+        )
+        return {
+            "clause_index": neg_clause.index if neg_clause is not None else None,
+            "role": "negation",
+            "kind": "negation",
+            "span": structure.negation_constraints[0],
+            "target": target,
+            "start": neg_clause.start if neg_clause is not None else None,
+            "end": neg_clause.end if neg_clause is not None else None,
+        }
+    if not structure.spatial_constraints:
+        return None
+    final_spatial = [c for c in structure.spatial_constraints if c["role"] == "final"]
+    chosen = final_spatial[0] if final_spatial else structure.spatial_constraints[0]
+    return dict(chosen)
+
+
+def _extract_clause_motion_directions(clause_text: str) -> set[str]:
+    """Return egocentric motion/turn directions in a clause, excluding 'With <NP> on/to your side' anchors."""
+    cleaned = _SELECTIVE_EGO_ANCHOR_RE.sub("", _clean_phrase(clause_text))
+    dirs: set[str] = set()
+    for match in _SELECTIVE_MOTION_DIR_RE.finditer(cleaned):
+        for group_name in ("d1", "d2", "d3", "d4"):
+            val = match.group(group_name)
+            if val:
+                dirs.add(val.lower())
+    return dirs
+
+
+def evaluate_selective_spatial_gate(
+    *,
+    raw_instruction: str,
+    structure: InstructionStructure,
+    e3_result: InstructionEnhancementResult,
+    max_tokens: int = HARD_MAX_GUIDANCE_TOKENS,
+) -> SelectiveSpatialGateDecision:
+    """Evaluate the frozen E4-Selective gate on an already-built E3 adaptive_spatial candidate.
+
+    Strictly operates on raw_instruction, E3's parsed structure, E3's candidate result,
+    and token budget cap. Never reads episode_id, scene_id, labels, or evaluation metrics.
+    """
+    chosen = select_e3_spatial_constraint(structure)
+    cidx: int | None = (
+        int(chosen["clause_index"])
+        if chosen is not None and chosen.get("clause_index") is not None
+        else None
+    )
+    role: str | None = str(chosen["role"]) if chosen is not None and chosen.get("role") is not None else None
+    kind: str | None = str(chosen["kind"]) if chosen is not None and chosen.get("kind") is not None else None
+    span: str = _clean_phrase(str(chosen.get("span") or "")) if chosen is not None else ""
+
+    rejection_reasons: list[str] = []
+
+    # 1. Existing parser reliability & non-simple instruction check.
+    parse_reliable_ok = bool(
+        structure.parse_reliable
+        and not structure.has_conditional_branch
+        and not structure.is_simple
+    )
+    if not parse_reliable_ok:
+        if structure.unreliable_reason:
+            rejection_reasons.append(structure.unreliable_reason)
+        elif structure.has_conditional_branch:
+            rejection_reasons.append("conditional_branching_preserved")
+        elif structure.is_simple:
+            rejection_reasons.append("simple_instruction_passthrough")
+        else:
+            rejection_reasons.append("unreliable_parse")
+
+    # 2. Existing E3 semantic guard & hard token budget check.
+    e3_guard_and_budget_ok = bool(
+        e3_result.guard_passed
+        and bool(e3_result.guidance)
+        and e3_result.guidance_tokens <= max_tokens
+    )
+    if not e3_guard_and_budget_ok:
+        if e3_result.fallback_reason:
+            if e3_result.fallback_reason not in rejection_reasons:
+                rejection_reasons.append(e3_result.fallback_reason)
+        elif e3_result.guidance_tokens > max_tokens:
+            rejection_reasons.append(f"guidance_exceeds_hard_token_cap:{e3_result.guidance_tokens}>{max_tokens}")
+        else:
+            rejection_reasons.append("no_e3_candidate_guidance")
+
+    # 3. Selected constraint must be intermediate (not final target spotlight, not negation).
+    not_final_or_negation_ok = bool(
+        chosen is not None
+        and role == "intermediate"
+        and not structure.negation_constraints
+    )
+    if not not_final_or_negation_ok:
+        if structure.negation_constraints or role == "negation":
+            rejection_reasons.append("negation_constraint_not_selected")
+        elif role == "final":
+            rejection_reasons.append("final_target_emphasis_rejected")
+        else:
+            rejection_reasons.append("no_intermediate_spatial_constraint")
+
+    # 4. Selected constraint must occur early in the instruction (clause_index <= 1).
+    early_clause_ok = bool(cidx is not None and 0 <= cidx <= 1 and cidx < len(structure.clauses))
+    if not early_clause_ok:
+        rejection_reasons.append(
+            f"late_clause_index_rejected:{cidx}" if cidx is not None else "missing_clause_index"
+        )
+
+    # 5. Selected constraint must be an explicit egocentric lateral or orientation reference.
+    side_match = _SELECTIVE_EGO_SIDE_RE.match(span) if span else None
+    anchor_match = _SELECTIVE_EGO_ANCHOR_RE.match(span) if span else None
+    is_anchor = anchor_match is not None
+    ego_match = anchor_match if is_anchor else side_match
+    egocentric_ref_ok = bool(
+        chosen is not None
+        and kind == "attribute_clause"
+        and ego_match is not None
+    )
+    if not egocentric_ref_ok:
+        rejection_reasons.append("non_egocentric_or_non_lateral_constraint")
+
+    # 6. No truncation, malformed syntax, quotes, cross-constituent cut, or dangling reference.
+    clause = structure.clauses[cidx] if (cidx is not None and 0 <= cidx < len(structure.clauses)) else None
+    ref_obj = _clean_phrase(ego_match.group("ref") or "") if (ego_match is not None and ego_match.group("ref")) else ""
+    dangling_ref = bool(ref_obj and _SELECTIVE_DANGLING_REF_RE.match(ref_obj))
+    cross_constituent = bool(span and _SELECTIVE_CROSS_CONSTITUENT_RE.search(span))
+    has_quotes = bool(span and ("'" in span or '"' in span))
+    malformed_clause = bool(
+        clause is not None
+        and (
+            _SELECTIVE_MALFORMED_PREP_RE.search(clause.text)
+            or _SUSPICIOUS_SPLIT_TYPO_RE.search(clause.text)
+            or _SUSPICIOUS_START_TYPO_RE.search(clause.text)
+        )
+    )
+    no_truncation_or_dangling_ok = bool(
+        bool(span)
+        and not dangling_ref
+        and not cross_constituent
+        and not has_quotes
+        and not malformed_clause
+    )
+    if not no_truncation_or_dangling_ok:
+        if dangling_ref:
+            rejection_reasons.append("dangling_spatial_reference")
+        if cross_constituent:
+            rejection_reasons.append("cross_constituent_span_truncation")
+        if has_quotes:
+            rejection_reasons.append("quoted_text_span_rejected")
+        if malformed_clause:
+            rejection_reasons.append("malformed_clause_syntax")
+        if not span:
+            rejection_reasons.append("empty_spatial_span")
+
+    # 7. Action binding & stage/reference-aware semantic scope check.
+    #    Note: instructions containing both left and right are NOT blindly rejected;
+    #    we evaluate action role, reference-frame vs motion direction, and clause stage.
+    action_binding_and_scope_ok = True
+    if clause is None:
+        action_binding_and_scope_ok = False
+        rejection_reasons.append("missing_selected_clause")
+    else:
+        if clause.is_conditional or clause.is_check_clause or clause.has_negation:
+            action_binding_and_scope_ok = False
+            rejection_reasons.append("unsafe_clause_modality")
+
+        # Bare lateral side modifiers (without With-anchor) require an active motion/turn clause.
+        if side_match is not None and clause.action_kind not in {"transit", "turn"}:
+            action_binding_and_scope_ok = False
+            rejection_reasons.append(f"non_action_clause_binding:{clause.action_kind}")
+
+        # Reject if the selected span sits inside a subordinate temporal tail ("until/before/after ...").
+        if span:
+            low_clause = clause.text.casefold()
+            low_span = span.casefold()
+            span_pos = low_clause.find(low_span)
+            if span_pos > 0 and _SELECTIVE_TEMPORAL_SUBORD_RE.search(low_clause[:span_pos]):
+                action_binding_and_scope_ok = False
+                rejection_reasons.append("subordinate_temporal_scope_conflict")
+
+        # Stage- and action-aware direction consistency (only when span has a clear left/right polarity).
+        span_dir = ego_match.group("dir").lower() if ego_match is not None else None
+        if span_dir is not None:
+            opposite = "right" if span_dir == "left" else "left"
+            # (a) Prior clause (j < cidx) has an explicit opposite motion/turn direction.
+            prior_motion_dirs: set[str] = set()
+            for prev_clause in structure.clauses[:cidx]:
+                if prev_clause.is_conditional or prev_clause.is_check_clause:
+                    continue
+                prior_motion_dirs.update(_extract_clause_motion_directions(prev_clause.text))
+            if opposite in prior_motion_dirs:
+                action_binding_and_scope_ok = False
+                rejection_reasons.append("prior_stage_opposite_direction_conflict")
+
+            # (b) Same clause contains an explicit opposite motion/turn direction.
+            same_clause_motion_dirs = _extract_clause_motion_directions(clause.text)
+            if opposite in same_clause_motion_dirs:
+                action_binding_and_scope_ok = False
+                rejection_reasons.append("same_clause_action_direction_conflict")
+
+    # 8. Verbatim E3 guidance grounding sanity check (never modifies E3 text; rejects on mismatch).
+    verbatim_e3_ok = bool(
+        e3_result.guidance
+        and span
+        and _contains_verbatim_ci(raw_instruction, span)
+        and _contains_verbatim_ci(e3_result.guidance, span)
+    )
+    if not verbatim_e3_ok:
+        rejection_reasons.append("e3_guidance_span_mismatch")
+
+    gate_checks = {
+        "parse_reliable": parse_reliable_ok,
+        "e3_guard_and_budget_ok": e3_guard_and_budget_ok,
+        "not_final_or_negation": not_final_or_negation_ok,
+        "early_clause_index": early_clause_ok,
+        "egocentric_lateral_or_orientation_ref": egocentric_ref_ok,
+        "no_truncation_typo_or_dangling_ref": no_truncation_or_dangling_ok,
+        "valid_action_binding_and_no_scope_conflict": action_binding_and_scope_ok,
+        "verbatim_e3_span_grounding": verbatim_e3_ok,
+    }
+    accepted = all(gate_checks.values())
+    return SelectiveSpatialGateDecision(
+        accepted=accepted,
+        e3_candidate_guidance=e3_result.guidance,
+        e3_candidate_tokens=e3_result.guidance_tokens,
+        selected_spatial_constraint=chosen,
+        clause_index=cidx,
+        role=role,
+        kind=kind,
+        gate_checks=gate_checks,
+        rejection_reasons=() if accepted else tuple(rejection_reasons),
+    )
+
+
 def _build_spatial_sentence(structure: InstructionStructure) -> tuple[str | None, list[str]]:
     """Build Rule-SPATIAL sentence preserving verbatim disambiguation and negation spans."""
     if structure.negation_constraints:
@@ -974,6 +1304,51 @@ def enhance_instruction(
             structure=empty_struct,
         )
 
+    if mode == "adaptive_spatial_selective":
+        # Reuse the exact E3 adaptive_spatial parser, candidate generator, template,
+        # semantic guard, and 35-token hard cap; apply only the frozen selective gate.
+        e3_result = enhance_instruction(
+            raw,
+            "adaptive_spatial",
+            token_counter=token_counter,
+            max_tokens=max_tokens,
+        )
+        gate = evaluate_selective_spatial_gate(
+            raw_instruction=raw,
+            structure=e3_result.structure,
+            e3_result=e3_result,
+            max_tokens=max_tokens,
+        )
+        if gate.accepted:
+            return InstructionEnhancementResult(
+                mode=mode,
+                original_instruction=raw,
+                guidance=e3_result.guidance,
+                triggered_rules=("SPATIAL_SELECTIVE",),
+                fallback_reason=None,
+                guidance_tokens=e3_result.guidance_tokens,
+                token_count_source=e3_result.token_count_source,
+                guard_passed=True,
+                structure=e3_result.structure,
+                selective_gate=gate,
+            )
+        return InstructionEnhancementResult(
+            mode=mode,
+            original_instruction=raw,
+            guidance="",
+            triggered_rules=("SELECTIVE_FALLBACK",),
+            fallback_reason=(
+                gate.rejection_reasons[0]
+                if gate.rejection_reasons
+                else "selective_gate_rejected"
+            ),
+            guidance_tokens=0,
+            token_count_source=e3_result.token_count_source,
+            guard_passed=e3_result.guard_passed,
+            structure=e3_result.structure,
+            selective_gate=gate,
+        )
+
     structure = analyze_instruction(raw)
 
     if mode == "static_uniform":
@@ -1143,11 +1518,14 @@ __all__ = [
     "InstructionEnhancementResult",
     "InstructionStructure",
     "STATIC_UNIFORM_GUIDANCE",
+    "SelectiveSpatialGateDecision",
     "TARGET_MAX_GUIDANCE_TOKENS",
     "analyze_instruction",
     "asdict",
     "enhance_instruction",
     "estimate_token_count",
+    "evaluate_selective_spatial_gate",
     "make_tokenizer_counter",
+    "select_e3_spatial_constraint",
     "validate_semantic_guard",
 ]

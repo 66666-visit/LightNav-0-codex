@@ -33,6 +33,7 @@ from lightnav.instruction_enhancement import (
     InstructionEnhancementResult,
     enhance_instruction,
     make_tokenizer_counter,
+    select_e3_spatial_constraint,
 )
 from lightnav.tracking import TrackingAgent
 from lightnav.velocity import first_waypoint_to_velocity_cmd
@@ -180,7 +181,10 @@ class TrajVocabVLNCEPolicy:
         self.instruction_enhancement_mode: str = instruction_enhancement_mode
         self._prompt_guidance: str = ""
         self._instruction_enhancement: InstructionEnhancementResult | None = None
+        self._episode_enhancement_snapshot: InstructionEnhancementResult | None = None
         self._instruction_enhancement_calls: int = 0
+        self._guidance_budget_fallback_steps: list[int] = []
+        self._guidance_inference_steps: int = 0
 
         self.memory_enabled = bool(memory_enabled)
         self.memory_verbose = bool(memory_verbose)
@@ -287,6 +291,8 @@ class TrajVocabVLNCEPolicy:
 
     def _build_episode_guidance(self, instruction: str) -> None:
         """Compute and cache P2 suffix guidance once per episode."""
+        self._guidance_budget_fallback_steps = []
+        self._guidance_inference_steps = 0
         if self.instruction_enhancement_mode == "off":
             self._prompt_guidance = ""
             self._instruction_enhancement = None
@@ -306,7 +312,103 @@ class TrajVocabVLNCEPolicy:
         )
         self._instruction_enhancement_calls += 1
         self._instruction_enhancement = result
+        self._episode_enhancement_snapshot = result
         self._prompt_guidance = result.guidance
+
+    def build_episode_enhancement_diagnostic(
+        self,
+        *,
+        episode_id: str,
+        habitat_episode_id: str,
+        scene_id: str,
+        rollout_idx: int = 0,
+    ) -> dict[str, Any] | None:
+        """Return a flat, JSON-serializable episode-level prompt enhancement record."""
+        if self.instruction_enhancement_mode == "off":
+            return None
+        enh = self._instruction_enhancement or self._episode_enhancement_snapshot
+        gate = enh.selective_gate if enh is not None else None
+        if gate is not None:
+            e3_candidate = gate.e3_candidate_guidance
+            candidate_tokens = gate.e3_candidate_tokens
+            selected_constraint = (
+                dict(gate.selected_spatial_constraint)
+                if gate.selected_spatial_constraint is not None
+                else None
+            )
+            clause_index = gate.clause_index
+            role = gate.role
+            kind = gate.kind
+            gate_checks = dict(gate.gate_checks)
+            rejection_reasons = list(gate.rejection_reasons)
+        else:
+            selected_constraint = (
+                select_e3_spatial_constraint(enh.structure)
+                if enh is not None and self.instruction_enhancement_mode == "adaptive_spatial"
+                else None
+            )
+            e3_candidate = (
+                enh.guidance
+                if enh is not None and self.instruction_enhancement_mode == "adaptive_spatial"
+                else None
+            )
+            candidate_tokens = (
+                enh.guidance_tokens
+                if enh is not None and self.instruction_enhancement_mode == "adaptive_spatial"
+                else (enh.guidance_tokens if enh is not None else 0)
+            )
+            clause_index = (
+                int(selected_constraint["clause_index"])
+                if selected_constraint is not None
+                and selected_constraint.get("clause_index") is not None
+                else None
+            )
+            role = (
+                str(selected_constraint["role"])
+                if selected_constraint is not None
+                and selected_constraint.get("role") is not None
+                else None
+            )
+            kind = (
+                str(selected_constraint["kind"])
+                if selected_constraint is not None
+                and selected_constraint.get("kind") is not None
+                else None
+            )
+            gate_checks = {}
+            rejection_reasons = (
+                [enh.fallback_reason]
+                if enh is not None and enh.fallback_reason
+                else []
+            )
+        adopted = enh.guidance if enh is not None else ""
+        return {
+            "episode_id": episode_id,
+            "habitat_episode_id": habitat_episode_id,
+            "scene_id": scene_id,
+            "rollout_idx": rollout_idx,
+            "mode": self.instruction_enhancement_mode,
+            "original_instruction": enh.original_instruction if enh is not None else self.instruction,
+            "e3_candidate_guidance": e3_candidate,
+            "adopted_guidance": adopted,
+            "accepted": bool(adopted),
+            "triggered_rules": list(enh.triggered_rules) if enh is not None else [],
+            "fallback_reason": enh.fallback_reason if enh is not None else None,
+            "selected_spatial_constraint": selected_constraint,
+            "clause_index": clause_index,
+            "role": role,
+            "kind": kind,
+            "gate_checks": gate_checks,
+            "rejection_reasons": rejection_reasons,
+            "guidance_tokens": enh.guidance_tokens if enh is not None else 0,
+            "candidate_guidance_tokens": candidate_tokens,
+            "token_count_source": enh.token_count_source if enh is not None else "unknown",
+            "guard_passed": enh.guard_passed if enh is not None else True,
+            "runtime_budget_fallback_any": bool(self._guidance_budget_fallback_steps),
+            "runtime_budget_fallback_count": len(self._guidance_budget_fallback_steps),
+            "runtime_budget_fallback_steps": list(self._guidance_budget_fallback_steps),
+            "episode_inference_steps": self._guidance_inference_steps,
+        }
 
     def reset(self, obs: dict[str, Any] | None = None, *,
               memory_episode_id: str | None = None,
@@ -341,6 +443,9 @@ class TrajVocabVLNCEPolicy:
         self.last_memory_text = ""
         self._prompt_guidance = ""
         self._instruction_enhancement = None
+        self._episode_enhancement_snapshot = None
+        self._guidance_budget_fallback_steps = []
+        self._guidance_inference_steps = 0
         if self._memory_episode_open:
             if outcome is None:
                 self.memory_manager.close_episode()
@@ -1590,8 +1695,12 @@ class TrajVocabVLNCEPolicy:
         if "l3_query_stats" in prompt_context:
             diagnostic["l3_query_stats"] = prompt_context["l3_query_stats"]
         if self.instruction_enhancement_mode != "off":
+            self._guidance_inference_steps += 1
+            if guidance_budget_fallback and step not in self._guidance_budget_fallback_steps:
+                self._guidance_budget_fallback_steps.append(int(step))
             enh_info = self.instruction_enhancement_info or {}
-            diagnostic["instruction_enhancement"] = {
+            gate_info = enh_info.get("selective_gate") if isinstance(enh_info, dict) else None
+            step_enh: dict[str, Any] = {
                 "mode": self.instruction_enhancement_mode,
                 "active_guidance": active_guidance,
                 "triggered_rules": enh_info.get("triggered_rules", []),
@@ -1603,8 +1712,21 @@ class TrajVocabVLNCEPolicy:
                 "guidance_tokens": (
                     0 if guidance_budget_fallback else enh_info.get("guidance_tokens", 0)
                 ),
+                "token_count_source": enh_info.get("token_count_source"),
                 "guidance_budget_fallback": guidance_budget_fallback,
             }
+            if isinstance(gate_info, dict):
+                step_enh.update({
+                    "e3_candidate_guidance": gate_info.get("e3_candidate_guidance"),
+                    "accepted": gate_info.get("accepted"),
+                    "selected_spatial_constraint": gate_info.get("selected_spatial_constraint"),
+                    "clause_index": gate_info.get("clause_index"),
+                    "role": gate_info.get("role"),
+                    "kind": gate_info.get("kind"),
+                    "gate_checks": gate_info.get("gate_checks"),
+                    "rejection_reasons": gate_info.get("rejection_reasons"),
+                })
+            diagnostic["instruction_enhancement"] = step_enh
         return text, sample, diagnostic
 
     def act(self, obs: dict[str, Any], info: dict[str, Any] | None = None) -> dict:
@@ -1942,6 +2064,8 @@ class TrajVocabVLNCEPolicy:
                 self.last_model_inference_ms = (perf_counter() - started) * 1000.0
         else:
             started = perf_counter()
+            if self.instruction_enhancement_mode != "off":
+                self._guidance_inference_steps += 1
             try:
                 if self._prompt_guidance:
                     sample = build_vln_traj_sample(

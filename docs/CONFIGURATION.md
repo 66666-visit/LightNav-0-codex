@@ -175,6 +175,7 @@ the exact F6 baseline prompt byte for byte.
 | `static_uniform` | E1 | Uniform historical B-group static guidance in the P2 slot |
 | `adaptive_seq` | E2 | Ordered path sequence cue (`Rule-SEQ`) only |
 | `adaptive_spatial` | E3 | Spatial disambiguation / attribute / negation cue (`Rule-SPATIAL`) only |
+| `adaptive_spatial_selective` | E4-Selective | Frozen selective gate over `adaptive_spatial`: accepts E3 guidance verbatim only on early (`clause_index <= 1`) intermediate egocentric lateral/orientation cues passing reliability, syntax, scope, and budget checks; otherwise falls back to exact F6 |
 | `adaptive_stop` | E4 | Stop-condition cue (`Rule-STOP`) preserving exact spatial prepositions |
 | `adaptive_full` | E5 | Compact 1–2 cue adaptive selection (15–25 target, 35-token hard cap) |
 
@@ -190,6 +191,12 @@ In every mode:
   reserve) is checked against the serving context limit, falling back cleanly
   to the unenhanced prompt if the full prompt would overflow.
 - Never reads Episode ID, Scene ID, evaluation outcomes, GT paths, or RGB.
+- Whenever `--instruction_enhancement_mode` is not `off`, per-episode records
+  (original instruction, E3 candidate guidance, adopted guidance, selected
+  spatial constraint, `clause_index`/`role`/`kind`, gate checks, rejection
+  reasons, token counts + source, and runtime budget fallback records) are
+  persisted to `<output_dir>/instruction_enhancement_diagnostics.jsonl` and
+  merged across shards by `scripts/eval_habitat.sh`.
 
 For formal R2R validation, use [MEMORY_ABLATION.md](MEMORY_ABLATION.md).
 `scripts/run_memory_ablation.sh` requires `MODEL_PATH`, `YOLO_MODEL_PATH`, and

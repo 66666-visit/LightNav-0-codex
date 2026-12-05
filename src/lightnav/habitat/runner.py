@@ -42,7 +42,9 @@ from lightnav.habitat.experiment_integrity import (
 from lightnav.habitat.policy import TrajVocabVLNCEPolicy, extract_instruction
 from lightnav.habitat.progress import ProgressReporter
 from lightnav.habitat.prompt_artifacts import (
+    INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME,
     PROMPT_DIAGNOSTICS_FILENAME,
+    append_instruction_enhancement_diagnostic,
     append_prompt_diagnostics,
     build_prompt_protocol,
     legacy_prompt_diagnostic_row,
@@ -1242,6 +1244,11 @@ def run_habitat_eval(
         Path(prompt_diagnostics_path).touch(exist_ok=True)
     results_jsonl = os.path.join(output_dir, "results.jsonl")
     diagnostics_jsonl = os.path.join(output_dir, "memory_diagnostics.jsonl")
+    enhancement_diagnostics_jsonl: str | None = None
+    if cfg.instruction_enhancement_mode != "off":
+        enhancement_diagnostics_jsonl = os.path.join(
+            output_dir, INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME,
+        )
     trace_jsonl = Path(output_dir) / "step_trace.jsonl"
     trace_rgb_dir = Path(output_dir) / "rgb"
     if cfg.trace_steps:
@@ -1279,7 +1286,10 @@ def run_habitat_eval(
             if manifest is None or manifest["split"] != "val_unseen" or not manifest["episodes"]:
                 raise ValueError("formal evaluation requires a nonempty val_unseen server manifest")
         if cfg.resume:
-            for path in (results_jsonl, diagnostics_jsonl):
+            repair_paths = [results_jsonl, diagnostics_jsonl]
+            if enhancement_diagnostics_jsonl is not None:
+                repair_paths.append(enhancement_diagnostics_jsonl)
+            for path in repair_paths:
                 if repair_interrupted_jsonl_tail(path):
                     print(f"Archived an incomplete final JSONL row from {path}", flush=True)
         existing_results = (
@@ -1704,10 +1714,21 @@ def run_habitat_eval(
                 if viz is not None and obs.get("rgb") is not None:
                     viz.final_frame(obs["rgb"], step=step + 1, instruction=instruction)
             finally:
+                episode_enhancement_diag: dict[str, Any] | None = None
                 try:
                     if viz is not None:
                         video_rel = viz.end_episode()
                 finally:
+                    if (
+                        enhancement_diagnostics_jsonl is not None
+                        and hasattr(policy, "build_episode_enhancement_diagnostic")
+                    ):
+                        episode_enhancement_diag = policy.build_episode_enhancement_diagnostic(
+                            episode_id=episode_id,
+                            habitat_episode_id=habitat_ep_id,
+                            scene_id=habitat_scene_id,
+                            rollout_idx=0,
+                        )
                     if hasattr(policy, "close_episode"):
                         policy.close_episode()
 
@@ -1783,6 +1804,14 @@ def run_habitat_eval(
                 f.write(json.dumps(make_json_safe(result)) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
+            if (
+                enhancement_diagnostics_jsonl is not None
+                and episode_enhancement_diag is not None
+            ):
+                append_instruction_enhancement_diagnostic(
+                    enhancement_diagnostics_jsonl,
+                    make_json_safe(episode_enhancement_diag),
+                )
             results.append(result)
             completed_keys.add(ep_key)
             report_progress("complete", result)
@@ -1838,6 +1867,18 @@ def run_habitat_eval(
         extra_info["memory_prompt_mode"] = prompt_mode
     if prompt_diagnostics_path is not None:
         write_per_episode_csv(output_dir, results)
+    if (
+        enhancement_diagnostics_jsonl is not None
+        and results
+        and (
+            not os.path.isfile(enhancement_diagnostics_jsonl)
+            or os.path.getsize(enhancement_diagnostics_jsonl) < 1
+        )
+    ):
+        raise RuntimeError(
+            "instruction enhancement diagnostics file is missing or empty: "
+            f"{enhancement_diagnostics_jsonl}"
+        )
     if any(r.get("object_category") for r in results):
         print_objectnav_summary(results, elapsed, output_dir, extra_info=extra_info)
     else:

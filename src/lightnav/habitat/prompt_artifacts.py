@@ -24,6 +24,7 @@ from lightnav.memory.prompt_modes import (
 
 PROMPT_PROTOCOL_FILENAME = "prompt_protocol.json"
 PROMPT_DIAGNOSTICS_FILENAME = "prompt_diagnostics.jsonl"
+INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME = "instruction_enhancement_diagnostics.jsonl"
 PER_EPISODE_FILENAME = "per_episode.csv"
 
 _PER_EPISODE_FIELDS = (
@@ -253,6 +254,8 @@ def prompt_diagnostic_row(
         row[field] = diagnostic.get(field)
     if not isinstance(context, dict):
         row["prompt_diagnostic_missing"] = True
+        if isinstance(diagnostic.get("instruction_enhancement"), dict):
+            row["instruction_enhancement"] = diagnostic["instruction_enhancement"]
         return row
     layers = context.get("layers", {})
     l1 = layers.get("l1", {}) if isinstance(layers, dict) else {}
@@ -419,6 +422,8 @@ def prompt_diagnostic_row(
             len(adaptive.get("validated_object_ids", []))
             if adaptive.get("injected") else 0
         )
+    if isinstance(diagnostic.get("instruction_enhancement"), dict):
+        row["instruction_enhancement"] = diagnostic["instruction_enhancement"]
     return row
 
 
@@ -471,6 +476,52 @@ def append_prompt_diagnostics(path: str | Path, row: dict[str, Any]) -> None:
     with Path(path).open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         stream.flush()
+
+
+def append_instruction_enhancement_diagnostic(
+    path: str | Path, row: dict[str, Any],
+) -> None:
+    """Append one episode-level instruction enhancement diagnostic record with fsync."""
+    import os
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def merge_instruction_enhancement_diagnostics(
+    root: str | Path, shard_dirs: list[Path],
+) -> dict[str, Any]:
+    """Merge per-shard episode-level enhancement diagnostics and verify non-empty output."""
+    root_path = Path(root)
+    root_path.mkdir(parents=True, exist_ok=True)
+    merged = root_path / INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME
+    rows = 0
+    with merged.open("w", encoding="utf-8") as stream:
+        for shard in shard_dirs:
+            source = shard / INSTRUCTION_ENHANCEMENT_DIAGNOSTICS_FILENAME
+            if not source.is_file():
+                raise FileNotFoundError(
+                    f"instruction enhancement diagnostics are missing: {source}"
+                )
+            for line in source.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError(
+                        f"invalid instruction enhancement diagnostic row in {source}"
+                    )
+                stream.write(line + "\n")
+                rows += 1
+    if rows < 1 or merged.stat().st_size < 1:
+        raise ValueError(
+            f"merged instruction enhancement diagnostics file is empty: {merged}"
+        )
+    return {"path": str(merged), "rows": rows}
 
 
 def write_per_episode_csv(output_dir: str | Path, results: Iterable[dict[str, Any]]) -> Path:
@@ -580,6 +631,12 @@ def main(argv: list[str] | None = None) -> int:
     verify = sub.add_parser("verify", help="require a group's prompt artifacts")
     verify.add_argument("--group", required=True)
     verify.add_argument("--mode", required=True)
+    merge_enh = sub.add_parser(
+        "merge-enhancement",
+        help="merge per-shard episode-level instruction enhancement diagnostics under one root",
+    )
+    merge_enh.add_argument("--root", required=True)
+    merge_enh.add_argument("shards", nargs="+")
     args = parser.parse_args(argv)
     try:
         if args.command == "merge":
@@ -587,6 +644,12 @@ def main(argv: list[str] | None = None) -> int:
                 args.root, [Path(shard) for shard in args.shards],
             )
             print(f"merge: mode={summary['mode']} rows={summary['rows']}")
+            return 0
+        if args.command == "merge-enhancement":
+            summary = merge_instruction_enhancement_diagnostics(
+                args.root, [Path(shard) for shard in args.shards],
+            )
+            print(f"merge-enhancement: rows={summary['rows']} path={summary['path']}")
             return 0
         summary = validate_group_prompt_artifacts(args.group, expected_mode=args.mode)
         print(f"verify: mode={summary['mode']} rows={summary['prompt_diagnostic_rows']}")
