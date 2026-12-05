@@ -17,6 +17,7 @@ from lightnav.prompts import (
     UNIFIED_TRAJ_PROMPT_TEMPLATE,
     VLN_TRAJ_PROMPT_TEMPLATE,
     VLN_TRAJ_PROMPT_TEMPLATE_POOLED,
+    apply_prompt_guidance,
     build_video_block,
     to_rvq_prompt,
 )
@@ -32,6 +33,8 @@ def _build_slowfast_eval_sample(
     frame_ids: list[int] | None,
     bundle: "ModelBundle",
     task_prompt: str = UNIFIED_TRAJ_PROMPT_TEMPLATE,
+    *,
+    prompt_guidance: str = "",
 ) -> dict:
     """SlowFast sample, mirroring the training-time slowfast sample layout.
 
@@ -43,7 +46,7 @@ def _build_slowfast_eval_sample(
     ``frame_ids`` is accepted for signature symmetry with the windowed builders
     but unused: slowfast indexes the episode buffer by absolute position.
     """
-    template = task_prompt
+    template = apply_prompt_guidance(task_prompt, prompt_guidance) if prompt_guidance else task_prompt
     # rvq checkpoints train with the coarse-to-fine output sentence (to_rvq_prompt);
     # apply the same swap so the inference prompt equals the training prompt. flat
     # runs keep the base unified wording untouched.
@@ -76,6 +79,8 @@ def _build_windowed_sample(
     bundle: "ModelBundle",
     template: str,
     template_pooled: str,
+    *,
+    prompt_guidance: str = "",
 ) -> dict:
     """Shared body of the tracking / vln_traj builders (they differ only in templates).
 
@@ -90,7 +95,11 @@ def _build_windowed_sample(
     pool_mode = bundle.pool_mode
 
     if pool_enable and pool_spatial > 1 and total_frames > 2:
-        user_message = template_pooled.format(task=instruction)
+        effective_template = (
+            apply_prompt_guidance(template_pooled, prompt_guidance)
+            if prompt_guidance else template_pooled
+        )
+        user_message = effective_template.format(task=instruction)
         video_segments = [
             {
                 "video": video_tensor[:-2],
@@ -108,7 +117,11 @@ def _build_windowed_sample(
             },
         ]
     else:
-        user_message = template.format(task=instruction)
+        effective_template = (
+            apply_prompt_guidance(template, prompt_guidance)
+            if prompt_guidance else template
+        )
+        user_message = effective_template.format(task=instruction)
         video_segments = [
             {
                 "video": video_tensor,
@@ -136,10 +149,14 @@ def build_vln_traj_sample(
     instruction: str,
     frame_ids: list[int] | None,
     bundle: "ModelBundle",
+    *,
+    prompt_guidance: str = "",
 ) -> dict:
     """Sample for the ``vlnce_traj`` task (single trajectory token; VLN_TRAJ templates)."""
     if getattr(bundle, "slowfast_tiers", None):
-        return _build_slowfast_eval_sample(video_tensor, instruction, frame_ids, bundle)
+        return _build_slowfast_eval_sample(
+            video_tensor, instruction, frame_ids, bundle, prompt_guidance=prompt_guidance,
+        )
     return _build_windowed_sample(
         video_tensor,
         instruction,
@@ -147,6 +164,7 @@ def build_vln_traj_sample(
         bundle,
         VLN_TRAJ_PROMPT_TEMPLATE,
         VLN_TRAJ_PROMPT_TEMPLATE_POOLED,
+        prompt_guidance=prompt_guidance,
     )
 
 

@@ -55,6 +55,7 @@ from lightnav.habitat.results import (
     print_objectnav_summary,
     print_vlnce_summary,
 )
+from lightnav.instruction_enhancement import INSTRUCTION_ENHANCEMENT_MODES
 from lightnav.memory.adaptive_l3_query_config import AdaptiveL3QueryConfig
 from lightnav.memory.local_graph_config import LOCAL_GRAPH_PROTOCOL_VERSION, LocalGraphConfig
 from lightnav.memory.prompt_modes import (
@@ -266,6 +267,8 @@ class HabitatEvalConfig:
     step_diagnostics_episode_ids: tuple[str, ...] = ()
     step_diagnostics_max_step: int = 12
     step_diagnostics_path: str | None = None
+    # Opt-in instruction-only P2 suffix prompt enhancement (default off = exact F6 baseline).
+    instruction_enhancement_mode: str = "off"
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     seed: int | None = None
     strict_full_eval: bool = False
@@ -296,6 +299,11 @@ class HabitatEvalConfig:
             raise ValueError("trace_steps cannot resume an existing output")
         if type(self.step_diagnostics_max_step) is not int or self.step_diagnostics_max_step < 0:
             raise ValueError("step_diagnostics_max_step must be a nonnegative integer")
+        if self.instruction_enhancement_mode not in INSTRUCTION_ENHANCEMENT_MODES:
+            raise ValueError(
+                "instruction_enhancement_mode must be one of "
+                f"{INSTRUCTION_ENHANCEMENT_MODES}, got {self.instruction_enhancement_mode!r}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +614,7 @@ def build_velocity_policy(
         memory_verbose=cfg.verbose,
         memory_prompt_mode=cfg.memory.prompt_mode,
         step_diagnostics=step_diagnostics,
+        instruction_enhancement_mode=cfg.instruction_enhancement_mode,
     )
 
 
@@ -942,6 +951,7 @@ def _trace_prompt(policy: Any, *, forced_stop: bool) -> tuple[str | None, str]:
     sample = build_vln_traj_sample(
         agent._get_video_tensor(), agent.instruction,
         list(agent._history_frame_ids), engine.bundle,
+        prompt_guidance=str(getattr(policy, "prompt_guidance", "") or ""),
     )
     prompt = next(
         (turn.get("value") for turn in sample["conversations"] if turn.get("from") == "human"),

@@ -15,6 +15,7 @@ import os
 import sys
 
 from lightnav.habitat.runner import HabitatEvalConfig, MemoryConfig, run_habitat_eval
+from lightnav.instruction_enhancement import INSTRUCTION_ENHANCEMENT_MODES
 from lightnav.memory.adaptive_l3_query_config import AdaptiveL3QueryConfig
 from lightnav.memory.conceptgraphs_lite import GeometryConfig
 from lightnav.memory.local_graph_config import LocalGraphConfig
@@ -89,6 +90,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--step_diagnostics_path", default="",
         help="JSONL output path; default <output_dir>/step_diagnostics.jsonl.",
+    )
+    p.add_argument(
+        "--instruction_enhancement_mode",
+        choices=INSTRUCTION_ENHANCEMENT_MODES,
+        default=_DEFAULTS.instruction_enhancement_mode,
+        help="P2 suffix prompt enhancement mode (default: off, exact F6 baseline). "
+        "Keeps <navigation_task>, Memory instruction_landmarks, and RVQ output unchanged.",
     )
     p.add_argument(
         "--seed", type=int, default=_DEFAULTS.seed,
@@ -511,6 +519,7 @@ def config_from_args(args: argparse.Namespace) -> HabitatEvalConfig:
         ),
         step_diagnostics_max_step=args.step_diagnostics_max_step,
         step_diagnostics_path=args.step_diagnostics_path or None,
+        instruction_enhancement_mode=args.instruction_enhancement_mode,
         languages=args.languages,
         traj_vocab_path=args.traj_vocab_path,
         K=args.K,

@@ -161,6 +161,36 @@ bilinear interpolation kernel for a multi-threaded pool, so both YOLO
 extractors save the count before `predict` and restore it in a `finally`.
 These fields are observed values only; the probe never calls `set_num_threads`.
 
+### Adaptive P2 Suffix Prompt Enhancement
+
+`--instruction_enhancement_mode` selects an opt-in, deterministic, instruction-only
+enhancement inserted into the **P2 suffix slot** (immediately after
+`"You may be at the beginning, middle, or end of the task. "` and immediately
+before the trajectory-output contract sentence). It defaults to `off`, preserving
+the exact F6 baseline prompt byte for byte.
+
+| Mode | Experiment | Behavior |
+| --- | --- | --- |
+| `off` (default) | E0 | Unchanged F6 baseline prompt; zero extra parsing |
+| `static_uniform` | E1 | Uniform historical B-group static guidance in the P2 slot |
+| `adaptive_seq` | E2 | Ordered path sequence cue (`Rule-SEQ`) only |
+| `adaptive_spatial` | E3 | Spatial disambiguation / attribute / negation cue (`Rule-SPATIAL`) only |
+| `adaptive_stop` | E4 | Stop-condition cue (`Rule-STOP`) preserving exact spatial prepositions |
+| `adaptive_full` | E5 | Compact 1–2 cue adaptive selection (15–25 target, 35-token hard cap) |
+
+In every mode:
+
+- `<navigation_task>{original_instruction}</navigation_task>` stays byte-for-byte
+  unchanged;
+- Memory (`instruction_landmarks`, L1/L3, ViL3DRel, `once_per_object`) and the
+  evaluator continue to receive the original unmodified instruction;
+- Enhancement is computed once per Episode in `TrajVocabVLNCEPolicy.reset()`,
+  cached for that Episode, and cleared in `close_episode()`;
+- Full-prompt context budget (video + original prompt + guidance + generation
+  reserve) is checked against the serving context limit, falling back cleanly
+  to the unenhanced prompt if the full prompt would overflow.
+- Never reads Episode ID, Scene ID, evaluation outcomes, GT paths, or RGB.
+
 For formal R2R validation, use [MEMORY_ABLATION.md](MEMORY_ABLATION.md).
 `scripts/run_memory_ablation.sh` requires `MODEL_PATH`, `YOLO_MODEL_PATH`, and
 `DINO_MODEL_PATH` for the four-arm or topology A/B experiment. `--output-root DIR`

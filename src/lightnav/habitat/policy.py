@@ -28,6 +28,12 @@ import numpy as np
 from lightnav.inference.samples import build_vln_traj_sample
 from lightnav.inference.step_diagnostics import StepDiagnostics
 from lightnav.inference.torch_threads import current_cpu_threads
+from lightnav.instruction_enhancement import (
+    INSTRUCTION_ENHANCEMENT_MODES,
+    InstructionEnhancementResult,
+    enhance_instruction,
+    make_tokenizer_counter,
+)
 from lightnav.tracking import TrackingAgent
 from lightnav.velocity import first_waypoint_to_velocity_cmd
 from lightnav.vln_utils import parse_rvq_action_tokens, parse_traj_token
@@ -115,7 +121,13 @@ class TrajVocabVLNCEPolicy:
         memory_verbose: bool = False,
         memory_prompt_mode: str = "legacy",
         step_diagnostics: StepDiagnostics | None = None,
+        instruction_enhancement_mode: str = "off",
     ) -> None:
+        if instruction_enhancement_mode not in INSTRUCTION_ENHANCEMENT_MODES:
+            raise ValueError(
+                "instruction_enhancement_mode must be one of "
+                f"{INSTRUCTION_ENHANCEMENT_MODES}, got {instruction_enhancement_mode!r}"
+            )
         if (centroids is None) == (rvq_bundle is None):
             raise ValueError("pass exactly one of `centroids` (flat) or `rvq_bundle` (rvq).")
         self.method: str = "rvq" if rvq_bundle is not None else "flat"
@@ -165,6 +177,10 @@ class TrajVocabVLNCEPolicy:
         self.K: int | None = self.agent.K
         self.H: int = self.agent.H
         self.instruction: str = ""
+        self.instruction_enhancement_mode: str = instruction_enhancement_mode
+        self._prompt_guidance: str = ""
+        self._instruction_enhancement: InstructionEnhancementResult | None = None
+        self._instruction_enhancement_calls: int = 0
 
         self.memory_enabled = bool(memory_enabled)
         self.memory_verbose = bool(memory_verbose)
@@ -257,6 +273,41 @@ class TrajVocabVLNCEPolicy:
         )
         return combined, dict(manager.last_adaptive_l3_diagnostic)
 
+    @property
+    def prompt_guidance(self) -> str:
+        """Cached P2 suffix guidance for the current episode (empty when off/fallback)."""
+        return self._prompt_guidance
+
+    @property
+    def instruction_enhancement_info(self) -> dict[str, Any] | None:
+        """Episode-level enhancement metadata, or None when no episode is active."""
+        if self._instruction_enhancement is None:
+            return None
+        return self._instruction_enhancement.to_dict()
+
+    def _build_episode_guidance(self, instruction: str) -> None:
+        """Compute and cache P2 suffix guidance once per episode."""
+        if self.instruction_enhancement_mode == "off":
+            self._prompt_guidance = ""
+            self._instruction_enhancement = None
+            return
+        tokenizer = getattr(getattr(self.engine, "bundle", None), "tokenizer", None)
+        if tokenizer is None:
+            tokenizer = getattr(
+                getattr(getattr(self.engine, "bundle", None), "data_processor", None),
+                "tokenizer",
+                None,
+            )
+        token_counter = make_tokenizer_counter(tokenizer)
+        result = enhance_instruction(
+            instruction,
+            self.instruction_enhancement_mode,
+            token_counter=token_counter,
+        )
+        self._instruction_enhancement_calls += 1
+        self._instruction_enhancement = result
+        self._prompt_guidance = result.guidance
+
     def reset(self, obs: dict[str, Any] | None = None, *,
               memory_episode_id: str | None = None,
               memory_scene_id: str | None = None,
@@ -265,6 +316,7 @@ class TrajVocabVLNCEPolicy:
         self.close_episode()
         self.instruction = extract_instruction(obs) if obs is not None else ""
         self.agent.reset(self.instruction)
+        self._build_episode_guidance(self.instruction)
         self._clear_last()
         if self.memory_manager is not None:
             self._memory_episode_index += 1
@@ -287,6 +339,8 @@ class TrajVocabVLNCEPolicy:
         self.last_prompt_chars = None
         self.last_prompt_text = None
         self.last_memory_text = ""
+        self._prompt_guidance = ""
+        self._instruction_enhancement = None
         if self._memory_episode_open:
             if outcome is None:
                 self.memory_manager.close_episode()
@@ -460,6 +514,8 @@ class TrajVocabVLNCEPolicy:
         self.last_prompt_chars = None
         self.last_prompt_text = None
         self.last_memory_text = ""
+        self._prompt_guidance = ""
+        self._instruction_enhancement = None
         action = first_waypoint_to_velocity_cmd(
             np.zeros(3, dtype=np.float32), self.dt, self.lin_vel_range, self.ang_vel_range
         )
@@ -492,6 +548,7 @@ class TrajVocabVLNCEPolicy:
         base_sample = build_vln_traj_sample(
             self.agent._get_video_tensor(), self.agent.instruction,
             list(self.agent._history_frame_ids), self.engine.bundle,
+            prompt_guidance=self._prompt_guidance,
         )
         visible_frame_ids = tuple(
             int(frame_id)
@@ -708,6 +765,7 @@ class TrajVocabVLNCEPolicy:
         base_sample = build_vln_traj_sample(
             self.agent._get_video_tensor(), self.agent.instruction,
             list(self.agent._history_frame_ids), self.engine.bundle,
+            prompt_guidance=self._prompt_guidance,
         )
         budget = min(manager.local_graph_config.prompt_max_chars, manager.max_context_chars)
         context_source = "local_graph"
@@ -1082,11 +1140,38 @@ class TrajVocabVLNCEPolicy:
                         "mode": spatial_mode, "step": step,
                         "rejection_reason": f"{type(exc).__name__}: {exc}",
                     }
+        active_guidance = self._prompt_guidance
+        guidance_budget_fallback = False
         base_sample = build_vln_traj_sample(
             self.agent._get_video_tensor(), self.agent.instruction,
             list(self.agent._history_frame_ids), self.engine.bundle,
+            prompt_guidance=active_guidance,
         )
         token_budget_measurement = measure_memory_token_budget(self.engine, base_sample)
+        if active_guidance:
+            budget_overflow = (
+                isinstance(token_budget_measurement, MemoryTokenBudget)
+                and (
+                    token_budget_measurement.base_prompt_tokens
+                    + token_budget_measurement.generation_reserve_tokens
+                    + token_budget_measurement.safety_margin_tokens
+                    > token_budget_measurement.context_limit_tokens
+                )
+            )
+            processor_overflow = (
+                not isinstance(token_budget_measurement, MemoryTokenBudget)
+                and "processor input length" in getattr(token_budget_measurement, "reason", "")
+            )
+            if budget_overflow or processor_overflow:
+                # Full prompt (video + original prompt + guidance) exceeded serving context
+                # budget: fall back to the unmodified original prompt for this step.
+                active_guidance = ""
+                guidance_budget_fallback = True
+                base_sample = build_vln_traj_sample(
+                    self.agent._get_video_tensor(), self.agent.instruction,
+                    list(self.agent._history_frame_ids), self.engine.bundle,
+                )
+                token_budget_measurement = measure_memory_token_budget(self.engine, base_sample)
         token_budget = (
             token_budget_measurement
             if isinstance(token_budget_measurement, MemoryTokenBudget) else None
@@ -1295,7 +1380,19 @@ class TrajVocabVLNCEPolicy:
                 text, _ = self.engine.generate(sample)
                 break
             except ValueError as exc:
-                if context is None or "processor input length" not in str(exc):
+                if "processor input length" not in str(exc):
+                    raise
+                if context is None:
+                    if active_guidance:
+                        active_guidance = ""
+                        guidance_budget_fallback = True
+                        base_sample = build_vln_traj_sample(
+                            self.agent._get_video_tensor(), self.agent.instruction,
+                            list(self.agent._history_frame_ids), self.engine.bundle,
+                        )
+                        sample = base_sample
+                        length_rejections += 1
+                        continue
                     raise
                 length_rejections += 1
                 memory_tokens_injected = None
@@ -1492,6 +1589,22 @@ class TrajVocabVLNCEPolicy:
         }
         if "l3_query_stats" in prompt_context:
             diagnostic["l3_query_stats"] = prompt_context["l3_query_stats"]
+        if self.instruction_enhancement_mode != "off":
+            enh_info = self.instruction_enhancement_info or {}
+            diagnostic["instruction_enhancement"] = {
+                "mode": self.instruction_enhancement_mode,
+                "active_guidance": active_guidance,
+                "triggered_rules": enh_info.get("triggered_rules", []),
+                "fallback_reason": (
+                    "full_prompt_context_budget_exceeded"
+                    if guidance_budget_fallback
+                    else enh_info.get("fallback_reason")
+                ),
+                "guidance_tokens": (
+                    0 if guidance_budget_fallback else enh_info.get("guidance_tokens", 0)
+                ),
+                "guidance_budget_fallback": guidance_budget_fallback,
+            }
         return text, sample, diagnostic
 
     def act(self, obs: dict[str, Any], info: dict[str, Any] | None = None) -> dict:
@@ -1573,6 +1686,7 @@ class TrajVocabVLNCEPolicy:
                 self.agent.instruction,
                 list(self.agent._history_frame_ids),
                 self.engine.bundle,
+                prompt_guidance=self._prompt_guidance,
             )
             context = self.memory_manager.get_context()
             base_sample = sample
@@ -1829,13 +1943,27 @@ class TrajVocabVLNCEPolicy:
         else:
             started = perf_counter()
             try:
-                text, _ = self.engine.generate_from_frames(
-                    self.agent._get_video_tensor(),
-                    self.agent.instruction,
-                    predict_horizon=1,
-                    frame_ids=list(self.agent._history_frame_ids),
-                    task_type="vlnce_traj",
-                )
+                if self._prompt_guidance:
+                    sample = build_vln_traj_sample(
+                        self.agent._get_video_tensor(),
+                        self.agent.instruction,
+                        list(self.agent._history_frame_ids),
+                        self.engine.bundle,
+                        prompt_guidance=self._prompt_guidance,
+                    )
+                    self.last_prompt_text = next(
+                        turn["value"] for turn in sample["conversations"]
+                        if turn.get("from") == "human"
+                    )
+                    text, _ = self.engine.generate(sample)
+                else:
+                    text, _ = self.engine.generate_from_frames(
+                        self.agent._get_video_tensor(),
+                        self.agent.instruction,
+                        predict_horizon=1,
+                        frame_ids=list(self.agent._history_frame_ids),
+                        task_type="vlnce_traj",
+                    )
             finally:
                 self.last_model_inference_ms = (perf_counter() - started) * 1000.0
         if self._memory_episode_open:

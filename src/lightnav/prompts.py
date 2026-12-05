@@ -107,6 +107,44 @@ def build_video_block(num_segments: int) -> str:
 # flat wording.
 _RVQ_OUTPUT_SENTENCE = "Predict your future trajectory as a sequence of coarse-to-fine trajectory tokens. "
 _FLAT_OUTPUT_SENTENCE = "Predict your future trajectory as a trajectory id token. "
+_SINGLE_TRAJ_OUTPUT_SENTENCE = "Predict your future trajectory as a single trajectory id token. "
+
+
+def apply_prompt_guidance(template: str, guidance: str) -> str:
+    """Insert optional plain-text guidance in the P2 suffix slot before the output sentence.
+
+    The P2 slot sits immediately after the task progress sentence
+    (``"You may be at the beginning, middle, or end of the task. "``) and
+    immediately before the trailing trajectory-output contract sentence.
+    ``<navigation_task>{task}</navigation_task>`` and the memory injection site
+    immediately after ``</navigation_task>. `` remain byte-for-byte unchanged.
+
+    When ``guidance`` is empty, ``template`` is returned unchanged.
+    """
+    if not guidance:
+        return template
+    if not isinstance(guidance, str):
+        raise ValueError(f"prompt guidance must be a string, got {type(guidance).__name__}")
+    if any(ch in guidance for ch in ("<", ">", "{", "}", "\n", "\r", "\x00")):
+        raise ValueError(
+            "prompt guidance must be single-line plain text without angle brackets or format braces"
+        )
+    cleaned = " ".join(guidance.split())
+    if not cleaned:
+        return template
+    for output_sentence in (
+        _FLAT_OUTPUT_SENTENCE,
+        _RVQ_OUTPUT_SENTENCE,
+        _SINGLE_TRAJ_OUTPUT_SENTENCE,
+    ):
+        if template.endswith(output_sentence):
+            prefix = template[: -len(output_sentence)]
+            spacer = "" if prefix.endswith(" ") else " "
+            return f"{prefix}{spacer}{cleaned} {output_sentence}"
+    raise ValueError(
+        "apply_prompt_guidance: template does not end with a known trajectory output sentence: "
+        f"{template!r}"
+    )
 
 
 def to_rvq_prompt(template: str) -> str:
